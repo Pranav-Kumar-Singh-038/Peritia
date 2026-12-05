@@ -14,6 +14,63 @@ const ATTRIBUTE_META: Array<{ key: AttributeKey; label: string; short: string }>
   { key: 'vitality', label: 'Vitality', short: 'VIT' },
 ];
 
+/** Plain-language sources shown in the dashboard's attribute explainer. */
+export const ATTRIBUTE_INFO: Array<{
+  key: AttributeKey;
+  label: string;
+  short: string;
+  source: string;
+}> = [
+  {
+    key: 'strength',
+    label: 'Strength',
+    short: 'STR',
+    source: 'Bodybuilding 60% · Martial Arts 40%',
+  },
+  {
+    key: 'endurance',
+    label: 'Endurance',
+    short: 'END',
+    source: 'Bodybuilding 50% · Martial Arts 50%',
+  },
+  {
+    key: 'agility',
+    label: 'Agility',
+    short: 'AGI',
+    source: 'Martial Arts 80% · Bodybuilding 20%',
+  },
+  {
+    key: 'dexterity',
+    label: 'Dexterity',
+    short: 'DEX',
+    source: 'Guitar 35% · Harmonica 25% · Sketching 25% · 3D Design 15%',
+  },
+  {
+    key: 'focus',
+    label: 'Focus',
+    short: 'FOC',
+    source: 'DSA 40% · Language 30% · 3D Design 15% · Guitar 15%',
+  },
+  {
+    key: 'discipline',
+    label: 'Discipline',
+    short: 'DIS',
+    source: 'Quests (30d) 35% · Streak 20% · Sleep 15% · Nutrition 15% · Finance 15%',
+  },
+  {
+    key: 'creativity',
+    label: 'Creativity',
+    short: 'CRE',
+    source: 'Sketching 30% · 3D Design 30% · Guitar 25% · Harmonica 15%',
+  },
+  {
+    key: 'vitality',
+    label: 'Vitality',
+    short: 'VIT',
+    source: 'Sleep 40% · Nutrition 30% · Bodybuilding 20% · Martial Arts 10%',
+  },
+];
+
 function average(values: number[]): number {
   if (!values.length) return 0;
   return values.reduce((sum, value) => sum + value, 0) / values.length;

@@ -10,7 +10,8 @@ import React, {
   type ReactNode,
 } from 'react';
 import { BADGE_BY_ID, evaluateBadges } from '../data/badges';
-import { CURATED_QUEST_BY_ID, questDifficultyXp } from '../data/quests';
+import { CURATED_QUEST_BY_ID, questDifficultyXp, STARTER_SIDE_QUESTS } from '../data/quests';
+import { EK_HASEENA_THI } from '../data/riffCharts';
 import { computeFinance, financeLevelWithGate, financeMetricsFromCheckin } from '../logic/finance';
 import {
   applyPracticeXp,
@@ -30,6 +31,10 @@ import type {
   QuestCompletion,
   QuestDef,
   QuestDifficulty,
+  RiffChart,
+  RiffMode,
+  RiffNoteResult,
+  RiffTake,
   SkillId,
   ToastTone,
 } from '../types';
@@ -95,7 +100,10 @@ interface AppContextValue {
   dismissToast: () => void;
   createProfile: (name: string, mode: 'fresh' | 'demo', currency: string) => void;
   renameProfile: (name: string) => void;
-  updateSettings: (settings: Partial<AppSettings>) => void;
+  updateSettings: (
+    settings: Partial<AppSettings>,
+    options?: { silent?: boolean },
+  ) => void;
   assessSkill: (
     skillId: SkillId,
     scores: Record<string, number>,
@@ -111,6 +119,23 @@ interface AppContextValue {
   saveDailyCheckin: (
     input: Omit<DailyCheckin, 'id' | 'date' | 'createdAt'>,
   ) => void;
+  saveRiffTake: (input: {
+    chartId: string;
+    chartTitle: string;
+    mode: RiffMode;
+    tempo: number;
+    pitchAccuracy: number;
+    timingAccuracy: number;
+    score: number;
+    streak: number;
+    notesHit: number;
+    notesTotal: number;
+    durationMs: number;
+    calibrationMs: number;
+    noteResults: RiffNoteResult[];
+  }) => { take: RiffTake; xp: number; levelsGained: number } | null;
+  saveRiffChart: (chart: RiffChart) => void;
+  deleteRiffChart: (id: string) => void;
   importState: (json: string) => { ok: boolean; error?: string };
   eraseAllData: () => Promise<void>;
   loadDemoProfile: () => void;
@@ -164,15 +189,54 @@ function isAppState(value: unknown): value is AppState {
   );
 }
 
+function normalizeSettings(
+  parsed: (Partial<AppSettings> & { riffTuneString?: number }) | undefined,
+  base: AppSettings,
+): AppSettings {
+  const { riffTuneString: legacyTuneString, ...rest } = parsed ?? {};
+  const merged = { ...base, ...rest } as AppSettings;
+  const strings = Array.isArray(merged.riffTuneStrings)
+    ? merged.riffTuneStrings.filter(
+        (value) => Number.isInteger(value) && value >= 1 && value <= 6,
+      )
+    : [];
+  const legacy =
+    typeof legacyTuneString === 'number' &&
+    Number.isInteger(legacyTuneString) &&
+    legacyTuneString >= 1 &&
+    legacyTuneString <= 6
+      ? [legacyTuneString]
+      : [];
+  merged.riffTuneStrings = strings.length ? strings : legacy.length ? legacy : base.riffTuneStrings;
+  if (typeof merged.riffTuneMulti !== 'boolean') merged.riffTuneMulti = base.riffTuneMulti;
+  if (typeof merged.riffActiveChartId !== 'string' || !merged.riffActiveChartId) {
+    merged.riffActiveChartId = base.riffActiveChartId;
+  }
+  return merged;
+}
+
 function normalizeImported(parsed: AppState): AppState {
   const base = createFreshState(parsed.profile?.name ?? 'Wanderer', parsed.settings?.currency ?? 'USD');
+  const completedQuestIds = new Set(
+    (parsed.completions ?? []).map((completion) => completion.questId),
+  );
+  const legacyStarterIds = new Set(STARTER_SIDE_QUESTS);
+  const activeQuests = (parsed.activeQuests ?? []).filter(
+    (quest) =>
+      !(
+        quest.kind === 'side' &&
+        legacyStarterIds.has(quest.questId) &&
+        quest.progress === 0 &&
+        !completedQuestIds.has(quest.questId)
+      ),
+  );
   return {
     ...base,
     ...parsed,
     version: 1,
-    settings: { ...base.settings, ...parsed.settings },
+    settings: normalizeSettings(parsed.settings, base.settings),
     skills: parsed.skills.length ? parsed.skills : base.skills,
-    activeQuests: parsed.activeQuests ?? [],
+    activeQuests,
     customQuests: parsed.customQuests ?? [],
     completions: parsed.completions ?? [],
     assessments: parsed.assessments ?? [],
@@ -181,6 +245,8 @@ function normalizeImported(parsed: AppState): AppState {
     earnedBadges: parsed.earnedBadges ?? [],
     events: parsed.events ?? [],
     metDemoKeys: parsed.metDemoKeys ?? [],
+    riffTakes: parsed.riffTakes ?? [],
+    customRiffs: parsed.customRiffs ?? [],
     streak: parsed.streak ?? base.streak,
   };
 }
@@ -208,7 +274,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       .then((loaded) => {
         if (cancelled) return;
         if (loaded && isAppState(loaded)) {
-          setState(loaded);
+          setState(normalizeImported(loaded));
         } else if (loaded) {
           showToast('Saved data could not be read. Starting fresh.', 'danger');
         }
@@ -316,10 +382,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const updateSettings = useCallback(
-    (settings: Partial<AppSettings>) => {
+    (settings: Partial<AppSettings>, options?: { silent?: boolean }) => {
       if (!state) return;
       const draft = cloneState(state);
       draft.settings = { ...draft.settings, ...settings };
+      if (options?.silent) {
+        // Live tuning controls update frequently; skip the toast/haptic and
+        // let the debounced persistence effect save the latest values.
+        setState(draft);
+        return;
+      }
       finalize(draft, 'Settings updated.');
       if (settings.hapticsEnabled !== false) haptic('light');
     },
@@ -779,6 +851,124 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [state, finalize, haptic],
   );
 
+  const saveRiffTake = useCallback(
+    (input: {
+      chartId: string;
+      chartTitle: string;
+      mode: RiffMode;
+      tempo: number;
+      pitchAccuracy: number;
+      timingAccuracy: number;
+      score: number;
+      streak: number;
+      notesHit: number;
+      notesTotal: number;
+      durationMs: number;
+      calibrationMs: number;
+      noteResults: RiffNoteResult[];
+    }) => {
+      if (!state) return null;
+      const now = new Date().toISOString();
+      const today = dateKey(new Date(now));
+      const draft = cloneState(state);
+
+      const claimedToday = draft.riffTakes.some(
+        (take) => take.chartId === input.chartId && take.xpAwarded > 0 && take.createdAt.slice(0, 10) === today,
+      );
+      const baseXp = input.mode === 'perform' ? 15 : 10;
+      const xp = claimedToday ? 0 : baseXp;
+
+      const take: RiffTake = {
+        id: makeId('riff'),
+        chartId: input.chartId,
+        chartTitle: input.chartTitle,
+        mode: input.mode,
+        tempo: input.tempo,
+        pitchAccuracy: input.pitchAccuracy,
+        timingAccuracy: input.timingAccuracy,
+        score: input.score,
+        streak: input.streak,
+        notesHit: input.notesHit,
+        notesTotal: input.notesTotal,
+        durationMs: input.durationMs,
+        calibrationMs: input.calibrationMs,
+        xpAwarded: xp,
+        noteResults: input.noteResults,
+        createdAt: now,
+      };
+      draft.riffTakes = [take, ...draft.riffTakes].slice(0, 200);
+
+      let levelsGained = 0;
+      let newLevel = 0;
+      if (xp > 0) {
+        const guitar = draft.skills.find((skill) => skill.id === 'guitar');
+        if (guitar) {
+          const result = applyPracticeXp(guitar, xp);
+          levelsGained = result.levelsGained;
+          newLevel = result.skill.level;
+          draft.skills = draft.skills.map((skill) =>
+            skill.id === 'guitar' ? result.skill : skill,
+          );
+        }
+      }
+
+      registerActivity(draft, now);
+      addEvent(draft, {
+        type: 'quest',
+        title: `Riff Trainer · ${input.chartTitle}`,
+        detail: `${input.mode === 'perform' ? 'Perform' : 'Learn'} · ${Math.round(
+          input.pitchAccuracy,
+        )}% pitch${xp > 0 ? ` · +${xp} XP` : ' · daily XP already claimed'}`,
+        xp: xp || undefined,
+        skillId: 'guitar',
+        createdAt: now,
+      });
+
+      let message: string;
+      if (levelsGained > 0) {
+        message = `Level up! Guitar is now ${newLevel} · +${xp} XP`;
+        haptic('success');
+      } else if (xp > 0) {
+        message = `+${xp} XP · Riff Trainer`;
+        haptic('light');
+      } else {
+        message = 'Take saved · daily XP already claimed';
+        haptic('light');
+      }
+      finalize(draft, message, 'success');
+
+      return { take, xp, levelsGained };
+    },
+    [state, finalize, haptic],
+  );
+
+  const saveRiffChart = useCallback(
+    (chart: RiffChart) => {
+      if (!state) return;
+      const draft = cloneState(state);
+      const exists = draft.customRiffs.some((item) => item.id === chart.id);
+      draft.customRiffs = exists
+        ? draft.customRiffs.map((item) => (item.id === chart.id ? chart : item))
+        : [chart, ...draft.customRiffs].slice(0, 100);
+      draft.settings.riffActiveChartId = chart.id;
+      finalize(draft, exists ? 'Riff updated.' : 'Riff added to the library.', 'success');
+    },
+    [state, finalize],
+  );
+
+  const deleteRiffChart = useCallback(
+    (id: string) => {
+      if (!state) return;
+      const draft = cloneState(state);
+      draft.customRiffs = draft.customRiffs.filter((chart) => chart.id !== id);
+      if (draft.settings.riffActiveChartId === id) {
+        draft.settings.riffActiveChartId = EK_HASEENA_THI.id;
+      }
+      finalize(draft, 'Riff removed from the library.');
+    },
+    [state, finalize],
+  );
+
   const importState = useCallback(
     (json: string): { ok: boolean; error?: string } => {
       try {
@@ -829,6 +1019,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       createCustomQuest,
       saveFinanceCheckin,
       saveDailyCheckin,
+      saveRiffTake,
+      saveRiffChart,
+      deleteRiffChart,
       importState,
       eraseAllData,
       loadDemoProfile,
@@ -850,6 +1043,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       createCustomQuest,
       saveFinanceCheckin,
       saveDailyCheckin,
+      saveRiffTake,
+      saveRiffChart,
+      deleteRiffChart,
       importState,
       eraseAllData,
       loadDemoProfile,

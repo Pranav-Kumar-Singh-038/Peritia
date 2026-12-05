@@ -14,6 +14,7 @@ import {
   ProgressBar,
   Screen,
   SectionHeader,
+  SegmentedControl,
 } from '../components/ui';
 import { CURATED_QUESTS } from '../data/quests';
 import {
@@ -21,6 +22,7 @@ import {
   getRankGate,
   rankLabelForLevel,
   skillById,
+  workingSkillIds,
 } from '../logic/progression';
 import { useApp } from '../state/AppState';
 import { colors, difficultyColor, difficultyLabel, fonts } from '../theme';
@@ -31,31 +33,48 @@ type SkillFilter = SkillId | 'all';
 export function QuestBoardScreen({
   onCompleteQuest,
   onAddQuest,
+  onOpenSkills,
 }: {
   onCompleteQuest: (activeId: string) => void;
   onAddQuest: () => void;
+  onOpenSkills: () => void;
 }) {
   const { state, addSideQuest, removeActiveQuest, startMainQuest } = useApp();
   const [filter, setFilter] = useState<SkillFilter>('all');
+  const [scope, setScope] = useState<'working' | 'all'>('working');
   const activeMain = state?.activeQuests.find((quest) => quest.kind === 'main') ?? null;
   const [showMainOptions, setShowMainOptions] = useState(!activeMain);
 
   if (!state) return null;
 
+  const workingIds = workingSkillIds(state);
+  const scopeAllows = (skillId: SkillId) => scope === 'all' || workingIds.has(skillId);
+  const effectiveFilter = filter !== 'all' && !scopeAllows(filter) ? 'all' : filter;
   const mainSkill = activeMain ? skillById(state, activeMain.skillId) : null;
   const mainGate = mainSkill ? getRankGate(mainSkill, state.metDemoKeys) : null;
-  const activeSides = state.activeQuests.filter((quest) => quest.kind === 'side');
+  const activeSides = state.activeQuests.filter(
+    (quest) => quest.kind === 'side' && scopeAllows(quest.skillId),
+  );
+  const activeCount = state.activeQuests.filter(
+    (quest) => quest.kind === 'main' || scopeAllows(quest.skillId),
+  ).length;
   const activeQuestIds = new Set(state.activeQuests.map((quest) => quest.questId));
   const completedQuestIds = new Set(state.completions.map((completion) => completion.questId));
   const candidates = availableMainQuests(state).sort(
     (a, b) => skillById(state, b.skillId).level - skillById(state, a.skillId).level,
   );
   const catalog = [...CURATED_QUESTS, ...state.customQuests].filter(
-    (quest) => filter === 'all' || quest.skillId === filter,
+    (quest) =>
+      scopeAllows(quest.skillId) &&
+      (effectiveFilter === 'all' || quest.skillId === effectiveFilter),
   );
+  const scopeSkills =
+    scope === 'all'
+      ? state.skills
+      : state.skills.filter((skill) => workingIds.has(skill.id));
   const skillOptions: Array<{ id: SkillFilter; name: string; accent: string }> = [
     { id: 'all', name: 'All skills', accent: colors.gold },
-    ...state.skills.map((skill) => ({ id: skill.id, name: skill.name, accent: skill.accent })),
+    ...scopeSkills.map((skill) => ({ id: skill.id, name: skill.name, accent: skill.accent })),
   ];
 
   const isUnavailable = (quest: QuestDef) =>
@@ -70,7 +89,7 @@ export function QuestBoardScreen({
           <Text style={styles.word}>PERITIA</Text>
         </View>
         <Pill
-          label={`${state.activeQuests.length} ACTIVE`}
+          label={`${activeCount} ACTIVE`}
           color={colors.gold}
           background={colors.goldSoft}
           border={colors.goldBorder}
@@ -81,7 +100,7 @@ export function QuestBoardScreen({
         <View style={styles.titleCopy}>
           <Text style={styles.title}>Quests</Text>
           <Text style={styles.subtitle}>
-            One main quest for focus. Side quests for deliberate practice.
+            One main quest. Side quests only for the skills you are working on.
           </Text>
         </View>
         <OutlineButton label="New quest" icon="plus" onPress={onAddQuest} compact />
@@ -206,11 +225,32 @@ export function QuestBoardScreen({
       ) : null}
 
       <SectionHeader
-        title="Active side quests"
-        note={`${activeSides.length} in progress`}
+        title="Side quests"
+        note={scope === 'all' ? 'All skills' : `${workingIds.size} in focus`}
         action="Add quest"
         onAction={onAddQuest}
       />
+      <SegmentedControl
+        value={scope}
+        onChange={setScope}
+        options={[
+          { key: 'working', label: 'My skills', count: workingIds.size },
+          { key: 'all', label: 'All skills', count: state.skills.length },
+        ]}
+        style={{ marginBottom: 12 }}
+      />
+      {scope === 'working' && workingIds.size === 0 ? (
+        <Card>
+          <EmptyState
+            icon="compass"
+            title="No skills in focus"
+            body="Assess a skill or start a quest to bring its side quests into view. Side quests stay hidden until a discipline is actually in play."
+            action="Choose a skill"
+            onAction={onOpenSkills}
+          />
+        </Card>
+      ) : (
+        <>
       <Card style={styles.activeList}>
         {activeSides.length ? (
           activeSides.map((quest) => (
@@ -245,7 +285,7 @@ export function QuestBoardScreen({
         style={styles.filterWrap}
       >
         {skillOptions.map((option) => {
-          const active = option.id === filter;
+          const active = option.id === effectiveFilter;
           return (
             <Pressable
               key={option.id}
@@ -348,6 +388,8 @@ export function QuestBoardScreen({
           </Card>
         ) : null}
       </View>
+        </>
+      )}
 
       <Card style={styles.customCard}>
         <View style={styles.customTop}>
@@ -371,8 +413,9 @@ export function QuestBoardScreen({
       <View style={styles.footerNote}>
         <AppIcon name="info" size={12} color={colors.faint} />
         <Text style={styles.footerText}>
-          Main quests require three logged attempts to prove the rank standard. Side quests award
-          practice XP, capped at your current rank ceiling.
+          Side quests stay hidden until a skill is in focus. Assess a skill, log practice, or add
+          a quest to bring its library into view. Main quests require three logged attempts to
+          prove the rank standard.
         </Text>
       </View>
     </Screen>

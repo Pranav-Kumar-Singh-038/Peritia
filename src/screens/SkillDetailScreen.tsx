@@ -32,16 +32,20 @@ export function SkillDetailScreen({
   skillId,
   onBack,
   onAssess,
+  onOpenRiffTrainer,
 }: {
   skillId: SkillId;
   onBack: () => void;
   onAssess: (mode: AssessmentMode) => void;
+  onOpenRiffTrainer?: () => void;
 }) {
   const { state, startMainQuest } = useApp();
   if (!state) return null;
   const skill = state.skills.find((item) => item.id === skillId);
   if (!skill) return null;
   const tracked = skill.assessedAt !== null;
+  const guitarTakes = state.riffTakes.filter((take) => take.chartId === 'ek-haseena-thi-lead');
+  const bestGuitarTake = guitarTakes.reduce((best, take) => Math.max(best, take.score), 0);
   const gate = getRankGate(skill, state.metDemoKeys);
   const weighted = computeWeightedScore(skill.metrics, skill.scores);
   const currentRank = rankIndexForLevel(skill.level);
@@ -185,6 +189,52 @@ export function SkillDetailScreen({
             Practice XP is capped at {ceiling}. Meet the rank gate to keep climbing.
           </Text>
         </View>
+      ) : null}
+
+      {skill.id === 'guitar' && onOpenRiffTrainer ? (
+        <>
+          <SectionHeader title="Practice tools" note="Live audio" />
+          <Pressable
+            onPress={onOpenRiffTrainer}
+            style={({ pressed }) => [pressed && styles.pressed]}
+            accessibilityRole="button"
+            accessibilityLabel="Open Riff Trainer"
+          >
+            <Card style={styles.riffCard} accent={colors.teal}>
+              <View style={styles.riffRow}>
+                <IconBubble
+                  icon="audio-lines"
+                  size={44}
+                  iconSize={20}
+                  color={colors.teal}
+                  background={colors.tealSoft}
+                  border={colors.tealBorder}
+                />
+                <View style={styles.riffCopy}>
+                  <View style={styles.riffTitleRow}>
+                    <Text style={styles.riffTitle}>Riff Trainer</Text>
+                    <Pill
+                      label="LIVE"
+                      color={colors.teal}
+                      background={colors.tealSoft}
+                      border={colors.tealBorder}
+                    />
+                  </View>
+                  <Text style={styles.riffBody}>
+                    Play “Ek Haseena Thi” into the mic. Learn mode waits for every note;
+                    Perform mode scores pitch and timing.
+                  </Text>
+                  <Text style={styles.riffMeta}>
+                    {guitarTakes.length
+                      ? `${guitarTakes.length} takes · best ${Math.round(bestGuitarTake)}`
+                      : 'Mic check · calibration · 24-bar chart'}
+                  </Text>
+                </View>
+                <AppIcon name="chevronRight" size={16} color={colors.faint} />
+              </View>
+            </Card>
+          </Pressable>
+        </>
       ) : null}
 
       <SectionHeader
@@ -550,6 +600,44 @@ const styles = StyleSheet.create({
     fontFamily: fonts.regular,
     fontSize: 9,
     color: colors.gold2,
+  },
+  pressed: {
+    opacity: 0.72,
+  },
+  riffCard: {
+    padding: 13,
+  },
+  riffRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  riffCopy: {
+    flex: 1,
+    minWidth: 0,
+  },
+  riffTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  riffTitle: {
+    fontFamily: fonts.semibold,
+    fontSize: 13,
+    color: colors.text,
+  },
+  riffBody: {
+    fontFamily: fonts.regular,
+    fontSize: 8.5,
+    lineHeight: 13,
+    color: colors.muted,
+    marginTop: 4,
+  },
+  riffMeta: {
+    fontFamily: fonts.medium,
+    fontSize: 8,
+    color: colors.teal,
+    marginTop: 5,
   },
   metricsCard: {
     paddingHorizontal: 13,

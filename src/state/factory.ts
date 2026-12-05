@@ -1,5 +1,6 @@
 import { BADGES, evaluateBadges } from '../data/badges';
 import { CURATED_QUEST_BY_ID, STARTER_SIDE_QUESTS } from '../data/quests';
+import { EK_HASEENA_THI } from '../data/riffCharts';
 import { createSkillStates, SKILL_BY_ID } from '../data/skills';
 import { computeFinance, financeMetricsFromCheckin } from '../logic/finance';
 import { computeWeightedScore, mainQuestForSkill, rankLabelForLevel, rankIndexForLevel } from '../logic/progression';
@@ -51,10 +52,7 @@ export function activeFromQuest(quest: QuestDef, addedAt = new Date().toISOStrin
 export function createFreshState(name: string, currency = 'USD'): AppState {
   const now = new Date().toISOString();
   const skills = createSkillStates();
-  const activeQuests = STARTER_SIDE_QUESTS.map((id) => {
-    const quest = CURATED_QUEST_BY_ID[id];
-    return quest ? activeFromQuest(quest, now) : null;
-  }).filter((quest): quest is ActiveQuest => Boolean(quest));
+  const activeQuests: ActiveQuest[] = [];
 
   return {
     version: 1,
@@ -69,6 +67,18 @@ export function createFreshState(name: string, currency = 'USD'): AppState {
       currency,
       hapticsEnabled: true,
       assessmentReminders: false,
+      riffCalibrationMs: 80,
+      riffSensitivity: 50,
+      riffMinConfidence: 0.7,
+      riffPitchTolerance: 60,
+      riffStabilityFrames: 3,
+      riffMinFreq: 70,
+      riffMaxFreq: 1400,
+      riffTuneStrings: [1],
+      riffTuneMulti: false,
+      riffFretStart: 0,
+      riffFretEnd: 24,
+      riffActiveChartId: EK_HASEENA_THI.id,
     },
     skills,
     activeQuests,
@@ -78,6 +88,8 @@ export function createFreshState(name: string, currency = 'USD'): AppState {
     financeCheckins: [],
     dailyCheckins: [],
     earnedBadges: [],
+    riffTakes: [],
+    customRiffs: [],
     events: [
       {
         id: makeId('event'),
@@ -428,6 +440,18 @@ export function createDemoState(name: string, currency = 'USD'): AppState {
       currency,
       hapticsEnabled: true,
       assessmentReminders: false,
+      riffCalibrationMs: 80,
+      riffSensitivity: 50,
+      riffMinConfidence: 0.7,
+      riffPitchTolerance: 60,
+      riffStabilityFrames: 3,
+      riffMinFreq: 70,
+      riffMaxFreq: 1400,
+      riffTuneStrings: [1],
+      riffTuneMulti: false,
+      riffFretStart: 0,
+      riffFretEnd: 24,
+      riffActiveChartId: EK_HASEENA_THI.id,
     },
     skills,
     activeQuests,
@@ -437,6 +461,8 @@ export function createDemoState(name: string, currency = 'USD'): AppState {
     financeCheckins,
     dailyCheckins,
     earnedBadges: [],
+    riffTakes: [],
+    customRiffs: [],
     events,
     streak: {
       current: 12,

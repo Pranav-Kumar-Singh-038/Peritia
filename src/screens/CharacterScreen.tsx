@@ -1,64 +1,34 @@
 import { LinearGradient } from 'expo-linear-gradient';
-import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useState } from 'react';
+import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { AppIcon } from '../components/AppIcon';
 import { BrandMark } from '../components/Brand';
-import { ActiveQuestRow } from '../components/QuestRow';
 import { RadarChart } from '../components/RadarChart';
 import {
   Card,
-  EmptyState,
   GoldButton,
-  IconBubble,
   Pill,
   ProgressBar,
   RankChip,
   Screen,
-  SectionHeader,
 } from '../components/ui';
-import { deriveCharacter } from '../logic/attributes';
-import { getRankGate, rankLabelForLevel, skillById } from '../logic/progression';
-import { reassessmentsDue } from '../logic/reminders';
+import { ATTRIBUTE_INFO, deriveCharacter } from '../logic/attributes';
+import { workingSkills } from '../logic/progression';
 import { useApp } from '../state/AppState';
-import { colors, fonts, radii } from '../theme';
-import type { SkillId } from '../types';
-import { formatDate, todayKey } from '../utils/date';
-import { formatPercent } from '../utils/format';
+import { colors, fonts } from '../theme';
 
 export function CharacterScreen({
-  onOpenSkill,
   onOpenSkills,
-  onOpenQuests,
   onOpenJournal,
-  onOpenCheckin,
-  onCompleteQuest,
 }: {
-  onOpenSkill: (id: SkillId) => void;
   onOpenSkills: () => void;
-  onOpenQuests: () => void;
   onOpenJournal: () => void;
-  onOpenCheckin: () => void;
-  onCompleteQuest: (activeId: string) => void;
 }) {
   const { state } = useApp();
+  const [infoOpen, setInfoOpen] = useState(false);
   if (!state) return null;
   const character = deriveCharacter(state);
-  const mainQuest = state.activeQuests.find((quest) => quest.kind === 'main') ?? null;
-  const mainSkill = mainQuest ? skillById(state, mainQuest.skillId) : null;
-  const mainGate = mainSkill ? getRankGate(mainSkill, state.metDemoKeys) : null;
-  const sideQuests = state.activeQuests.filter((quest) => quest.kind === 'side');
-  const today = todayKey();
-  const checkin = state.dailyCheckins.find((item) => item.date === today);
-  const due = state.settings.assessmentReminders ? reassessmentsDue(state) : [];
-  const trackedSkills = state.skills.filter(
-    (skill) =>
-      skill.assessedAt !== null ||
-      (skill.id === 'finance' && state.financeCheckins.length > 0),
-  );
-  const stripSkills =
-    character.assessedSkills > 0
-      ? [...state.skills].sort((a, b) => b.level - a.level).slice(0, 4)
-      : state.skills.slice(0, 4);
+  const inFocus = workingSkills(state);
   const xpIntoLevel = character.totalXp % 500;
   const heroProgress = xpIntoLevel / 500;
 
@@ -116,58 +86,35 @@ export function CharacterScreen({
         <View style={styles.rankRow}>
           <RankChip label={character.rankLabel} />
           <Text style={styles.rankNote}>Rank {character.rank + 1} of 10</Text>
-          <Text style={styles.xpLabel}>
-            {xpIntoLevel} / 500 XP
-          </Text>
+          <Text style={styles.xpLabel}>{xpIntoLevel} / 500 XP</Text>
         </View>
         <ProgressBar progress={heroProgress} gradient height={4} style={{ marginTop: 9 }} />
         <View style={styles.heroFooter}>
           <Text style={styles.heroHint}>
-            {character.assessedSkills === 0
-              ? 'Assess your first skill to set a true baseline.'
-              : `${character.assessedSkills} skills tracked · ${character.totalXp.toLocaleString()} total XP`}
+            {inFocus.length === 0
+              ? 'Assess a skill to set a true baseline.'
+              : `${inFocus.length} ${inFocus.length === 1 ? 'skill' : 'skills'} in focus · ${character.totalXp.toLocaleString()} total XP`}
           </Text>
           <Text style={styles.heroFooterMark}>PROFICIENCY FIRST</Text>
         </View>
       </LinearGradient>
 
-      {character.assessedSkills === 0 ? (
-        <Card style={styles.starterCard} accent={colors.gold}>
-          <View style={styles.starterRow}>
-            <IconBubble icon="scan" size={38} iconSize={18} color={colors.gold} />
-            <View style={styles.starterCopy}>
-              <Text style={styles.starterTitle}>Your character is unwritten.</Text>
-              <Text style={styles.starterBody}>
-                Score each skill's metrics once. That baseline becomes your real starting level —
-                not zero.
-              </Text>
-            </View>
-          </View>
-          <GoldButton
-            label="Assess a skill"
-            icon="arrow-right"
-            onPress={onOpenSkills}
-            compact
-            style={{ marginTop: 13 }}
-          />
-        </Card>
-      ) : null}
-
-      {due.length > 0 ? (
+      <View style={styles.sectionRow}>
+        <View style={styles.sectionTitleRow}>
+          <Text style={styles.sectionTitle}>ATTRIBUTES</Text>
+          <Text style={styles.sectionNote}>Derived from skills</Text>
+        </View>
         <Pressable
-          onPress={onOpenSkills}
-          style={({ pressed }) => [styles.dueBanner, pressed && styles.pressed]}
+          onPress={() => setInfoOpen(true)}
+          hitSlop={10}
+          style={({ pressed }) => [styles.infoButton, pressed && styles.pressed]}
+          accessibilityRole="button"
+          accessibilityLabel="How attributes grow"
         >
-          <IconBubble icon="clock" size={28} iconSize={13} color={colors.violet} />
-          <Text style={styles.dueText}>
-            <Text style={styles.dueStrong}>{due.length}</Text>{' '}
-            {due.length === 1 ? 'skill is' : 'skills are'} due for a 90-day re-assessment.
-          </Text>
-          <AppIcon name="chevronRight" size={13} color={colors.faint} />
+          <AppIcon name="info" size={13} color={colors.gold} />
         </Pressable>
-      ) : null}
+      </View>
 
-      <SectionHeader title="Attributes" note="Derived from skills" />
       <Card style={styles.attributesCard}>
         <View style={styles.radarWrap}>
           <RadarChart attributes={character.attributes} size={146} />
@@ -190,194 +137,67 @@ export function CharacterScreen({
         </View>
       </Card>
 
-      <SectionHeader
-        title="Focus"
-        note={`1 main · ${sideQuests.length} side`}
-        action="Quest board"
-        onAction={onOpenQuests}
-      />
-
-      {mainQuest && mainSkill ? (
-        <LinearGradient
-          colors={['rgba(233,184,114,0.15)', 'rgba(18,25,36,0.97) 48%', 'rgba(15,21,31,0.98)']}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={styles.mainQuest}
-        >
-          <View style={styles.mainQuestBar} />
-          <View style={styles.questKicker}>
-            <View style={styles.kickerLabel}>
-              <AppIcon name="target" size={12} color={colors.gold} />
-              <Text style={styles.kickerText}>Main quest</Text>
-            </View>
-            <Text style={styles.questSkill}>
-              {mainSkill.name}
-              {mainGate ? ` · ${mainGate.targetRankName}` : ' · Rank gate'}
+      {inFocus.length === 0 ? (
+        <View style={styles.emptyRow}>
+          <View style={styles.emptyCopy}>
+            <Text style={styles.emptyTitle}>Nothing is growing yet.</Text>
+            <Text style={styles.emptyBody}>
+              Assess a skill to turn real practice into attributes.
             </Text>
           </View>
-          <Text style={styles.questTitle}>{mainQuest.title}</Text>
-          <Text style={styles.questSub}>
-            {mainGate
-              ? `Demonstrate the standard for ${mainGate.targetRankName}.`
-              : mainQuest.description}
-          </Text>
-          <View style={styles.segmentRow}>
-            <View style={styles.segments}>
-              {Array.from({ length: mainQuest.targetCount }).map((_, index) => (
-                <View
-                  key={index}
-                  style={[styles.segment, index < mainQuest.progress && styles.segmentFilled]}
-                />
-              ))}
-            </View>
-            <Text style={styles.questCount}>
-              {mainQuest.progress} / {mainQuest.targetCount}
-            </Text>
-          </View>
-          <View style={styles.questActions}>
-            <View style={styles.xpChip}>
-              <Text style={styles.xpChipText}>+{mainQuest.xp} XP</Text>
-            </View>
-            <GoldButton
-              label={mainQuest.progress > 0 ? 'Continue' : 'Log attempt'}
-              icon="arrow-right"
-              onPress={() => onCompleteQuest(mainQuest.id)}
-              compact
-            />
-          </View>
-        </LinearGradient>
+          <GoldButton label="Choose skill" icon="arrow-right" onPress={onOpenSkills} compact />
+        </View>
       ) : (
-        <Card style={styles.emptyFocus}>
-          <EmptyState
-            icon="target"
-            title={character.assessedSkills === 0 ? 'Assess first, then focus' : 'Choose a main quest'}
-            body={
-              character.assessedSkills === 0
-                ? 'Your main quest will appear once a skill has a baseline and a rank gate.'
-                : 'One main quest keeps your practice pointed at the next rank gate.'
-            }
-            action="Open quest board"
-            onAction={onOpenQuests}
-          />
-        </Card>
+        <Text style={styles.footnote}>
+          Attributes are summaries. They rise as the skills behind them rise — they cannot be
+          trained directly.
+        </Text>
       )}
 
-      <SectionHeader
-        title="Side quests"
-        note={`${sideQuests.length} active`}
-        action="View all"
-        onAction={onOpenQuests}
-      />
-      <Card style={styles.questList}>
-        {sideQuests.length ? (
-          sideQuests.slice(0, 3).map((quest) => {
-            const skill = skillById(state, quest.skillId);
-            return (
-              <ActiveQuestRow
-                key={quest.id}
-                active={quest}
-                skill={skill}
-                onPress={() => onCompleteQuest(quest.id)}
-              />
-            );
-          })
-        ) : (
-          <EmptyState
-            icon="map"
-            title="No side quests active"
-            body="Add a small, repeatable practice quest to keep momentum."
-            action="Browse quests"
-            onAction={onOpenQuests}
-          />
-        )}
-      </Card>
-
-      <SectionHeader title="Today" note="Ritual check-in" />
-      <Pressable
-        onPress={onOpenCheckin}
-        style={({ pressed }) => [styles.checkinCard, pressed && styles.pressed]}
+      <Modal
+        visible={infoOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setInfoOpen(false)}
       >
-        <IconBubble
-          icon={checkin ? 'check-circle' : 'moon'}
-          size={36}
-          iconSize={17}
-          color={checkin ? colors.green : colors.violet}
-        />
-        <View style={styles.checkinCopy}>
-          <Text style={styles.checkinTitle}>
-            {checkin ? 'Daily check-in complete' : 'How did today go?'}
-          </Text>
-          <Text style={styles.checkinBody} numberOfLines={1}>
-            {checkin
-              ? `${checkin.sleepHours}h sleep · Nutrition ${checkin.nutrition}/10 · Mood ${checkin.mood}/10`
-              : 'Log sleep, nutrition, mood, and energy in 20 seconds.'}
-          </Text>
-        </View>
-        <Text style={styles.checkinAction}>{checkin ? 'Edit' : 'Log'}</Text>
-        <AppIcon name="chevronRight" size={13} color={colors.faint} />
-      </Pressable>
-
-      <SectionHeader
-        title="Skills"
-        note={trackedSkills.length ? `${trackedSkills.length} tracked` : 'Unassessed'}
-        action="View all"
-        onAction={onOpenSkills}
-      />
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.skillStrip}
-        style={styles.skillStripWrap}
-      >
-        {stripSkills.map((skill) => {
-          const tracked =
-            skill.assessedAt !== null ||
-            (skill.id === 'finance' && state.financeCheckins.length > 0);
-          const progress =
-            skill.type === 'continuous' ? skill.level / 100 : Math.min(1, skill.xp / 100);
-          return (
-            <Pressable
-              key={skill.id}
-              onPress={() => onOpenSkill(skill.id)}
-              style={({ pressed }) => [
-                styles.skillCard,
-                { borderColor: `${skill.accent}22` },
-                pressed && styles.pressed,
-              ]}
-            >
-              <View style={[styles.skillGlow, { backgroundColor: skill.accent }]} />
-              <View style={styles.skillTop}>
-                <IconBubble
-                  icon={skill.icon}
-                  size={28}
-                  iconSize={14}
-                  color={skill.accent}
-                />
-                <Text style={styles.skillLevel}>{tracked ? skill.level : '—'}</Text>
+        <Pressable style={styles.modalBackdrop} onPress={() => setInfoOpen(false)}>
+          <Pressable style={styles.modalCard} onPress={() => undefined}>
+            <View style={styles.modalHeader}>
+              <View>
+                <Text style={styles.modalTitle}>How attributes grow</Text>
+                <Text style={styles.modalSubtitle}>Derived 0–100 · inactive skills count as 0</Text>
               </View>
-              <Text style={styles.skillName} numberOfLines={1}>
-                {skill.name}
-              </Text>
-              <Text style={[styles.skillRank, { color: tracked ? colors.faint : skill.accent }]}>
-                {tracked ? rankLabelForLevel(skill.level, skill.id) : 'Unassessed'}
-              </Text>
-              <ProgressBar
-                progress={tracked ? progress : 0}
-                color={skill.accent}
-                height={2}
-                style={{ marginTop: 8 }}
-              />
-            </Pressable>
-          );
-        })}
-      </ScrollView>
-
-      <View style={styles.footerRow}>
-        <Text style={styles.footerText}>Last active {formatDate(today, 'short')}</Text>
-        <Text style={styles.footerText}>
-          {state.completions.length} sessions · {formatPercent((character.assessedSkills / 9) * 100)} assessed
-        </Text>
-      </View>
+              <Pressable
+                onPress={() => setInfoOpen(false)}
+                hitSlop={10}
+                style={({ pressed }) => [styles.modalClose, pressed && styles.pressed]}
+                accessibilityLabel="Close"
+              >
+                <AppIcon name="x" size={14} color={colors.muted} />
+              </Pressable>
+            </View>
+            <View style={styles.modalList}>
+              {ATTRIBUTE_INFO.map((info) => {
+                const current =
+                  character.attributes.find((attribute) => attribute.key === info.key)?.value ?? 0;
+                return (
+                  <View key={info.key} style={styles.modalRow}>
+                    <View style={styles.modalRowTop}>
+                      <Text style={styles.modalName}>{info.label}</Text>
+                      <Text style={styles.modalValue}>{current}</Text>
+                    </View>
+                    <Text style={styles.modalSource}>{info.source}</Text>
+                  </View>
+                );
+              })}
+            </View>
+            <Text style={styles.modalFootnote}>
+              Skill levels feed attributes. Discipline and Vitality also use quest completions,
+              streaks, and daily check-ins.
+            </Text>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </Screen>
   );
 }
@@ -531,51 +351,40 @@ const styles = StyleSheet.create({
     letterSpacing: 1.1,
     color: 'rgba(233,184,114,0.5)',
   },
-  starterCard: {
-    marginTop: 14,
-    padding: 14,
-  },
-  starterRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 11,
-  },
-  starterCopy: {
-    flex: 1,
-  },
-  starterTitle: {
-    fontFamily: fonts.semibold,
-    fontSize: 13,
-    color: colors.text,
-  },
-  starterBody: {
-    fontFamily: fonts.regular,
-    fontSize: 10,
-    lineHeight: 15.5,
-    color: colors.muted,
-    marginTop: 3,
-  },
-  dueBanner: {
+  sectionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 9,
-    marginTop: 12,
-    padding: 10,
-    borderRadius: 13,
-    borderWidth: 1,
-    borderColor: colors.violetBorder,
-    backgroundColor: colors.violetSoft,
+    justifyContent: 'space-between',
+    marginTop: 20,
+    marginBottom: 10,
+    paddingHorizontal: 2,
   },
-  dueText: {
-    flex: 1,
-    fontFamily: fonts.regular,
-    fontSize: 9.5,
-    lineHeight: 14,
+  sectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 9,
+  },
+  sectionTitle: {
+    fontFamily: fonts.semibold,
+    fontSize: 10,
+    letterSpacing: 1.55,
+    textTransform: 'uppercase',
     color: colors.muted,
   },
-  dueStrong: {
-    fontFamily: fonts.semibold,
-    color: colors.violet,
+  sectionNote: {
+    fontFamily: fonts.regular,
+    fontSize: 9,
+    color: colors.faint,
+  },
+  infoButton: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.goldBorder,
+    backgroundColor: colors.goldSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   attributesCard: {
     flexDirection: 'row',
@@ -618,203 +427,121 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: colors.text,
   },
-  mainQuest: {
-    borderRadius: radii.xl,
+  emptyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 14,
+    padding: 12,
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: 'rgba(233,184,114,0.26)',
-    padding: 15,
-    overflow: 'hidden',
+    borderColor: colors.goldBorder,
+    backgroundColor: colors.goldSoft,
   },
-  mainQuestBar: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    bottom: 0,
-    width: 3,
-    backgroundColor: colors.gold,
-  },
-  questKicker: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  kickerLabel: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  kickerText: {
-    fontFamily: fonts.semibold,
-    fontSize: 8,
-    letterSpacing: 1.35,
-    textTransform: 'uppercase',
-    color: colors.gold,
-  },
-  questSkill: {
-    fontFamily: fonts.regular,
-    fontSize: 8,
-    color: colors.faint,
-    flexShrink: 1,
-    textAlign: 'right',
-  },
-  questTitle: {
-    fontFamily: fonts.semibold,
-    fontSize: 17,
-    letterSpacing: -0.35,
-    color: colors.text,
-    marginTop: 10,
-  },
-  questSub: {
-    fontFamily: fonts.regular,
-    fontSize: 10,
-    lineHeight: 15,
-    color: colors.muted,
-    marginTop: 4,
-  },
-  segmentRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    marginTop: 13,
-  },
-  segments: {
-    flex: 1,
-    flexDirection: 'row',
-    gap: 4,
-  },
-  segment: {
-    flex: 1,
-    height: 4,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-  },
-  segmentFilled: {
-    backgroundColor: colors.gold,
-    shadowColor: colors.gold,
-    shadowOpacity: 0.35,
-    shadowRadius: 5,
-    shadowOffset: { width: 0, height: 0 },
-  },
-  questCount: {
-    fontFamily: fonts.medium,
-    fontSize: 9,
-    color: colors.gold2,
-  },
-  questActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: 13,
-  },
-  xpChip: {
-    paddingHorizontal: 7,
-    paddingVertical: 4,
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: colors.tealBorder,
-    backgroundColor: colors.tealSoft,
-  },
-  xpChipText: {
-    fontFamily: fonts.semibold,
-    fontSize: 8,
-    color: colors.teal,
-  },
-  emptyFocus: {
-    padding: 4,
-  },
-  questList: {
-    overflow: 'hidden',
-  },
-  checkinCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    borderRadius: 15,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: 'rgba(18,25,36,0.72)',
-    padding: 11,
-  },
-  checkinCopy: {
+  emptyCopy: {
     flex: 1,
     minWidth: 0,
   },
-  checkinTitle: {
-    fontFamily: fonts.medium,
+  emptyTitle: {
+    fontFamily: fonts.semibold,
     fontSize: 11,
     color: colors.text,
   },
-  checkinBody: {
+  emptyBody: {
+    fontFamily: fonts.regular,
+    fontSize: 8.5,
+    lineHeight: 13,
+    color: colors.muted,
+    marginTop: 2,
+  },
+  footnote: {
+    fontFamily: fonts.regular,
+    fontSize: 8.5,
+    lineHeight: 13,
+    color: colors.faint,
+    marginTop: 14,
+    paddingHorizontal: 2,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: colors.overlay,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 22,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 380,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: colors.goldBorder,
+    backgroundColor: colors.surface,
+    padding: 16,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  modalTitle: {
+    fontFamily: fonts.displayBold,
+    fontSize: 22,
+    letterSpacing: -0.5,
+    color: colors.text,
+  },
+  modalSubtitle: {
     fontFamily: fonts.regular,
     fontSize: 8.5,
     color: colors.faint,
-    marginTop: 2,
+    marginTop: 3,
   },
-  checkinAction: {
-    fontFamily: fonts.semibold,
-    fontSize: 9,
-    color: colors.gold,
-  },
-  skillStripWrap: {
-    marginHorizontal: -18,
-  },
-  skillStrip: {
-    paddingHorizontal: 18,
-    paddingBottom: 4,
-    gap: 9,
-  },
-  skillCard: {
-    width: 126,
-    borderRadius: 16,
+  modalClose: {
+    width: 28,
+    height: 28,
+    borderRadius: 9,
     borderWidth: 1,
-    backgroundColor: 'rgba(18,25,36,0.92)',
-    padding: 11,
-    overflow: 'hidden',
-  },
-  skillGlow: {
-    position: 'absolute',
-    width: 70,
-    height: 70,
-    right: -32,
-    top: -36,
-    borderRadius: 35,
-    opacity: 0.12,
-  },
-  skillTop: {
-    flexDirection: 'row',
+    borderColor: colors.border,
+    backgroundColor: 'rgba(255,255,255,0.03)',
     alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalList: {
+    marginTop: 14,
+    gap: 10,
+  },
+  modalRow: {
+    paddingBottom: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.06)',
+  },
+  modalRowTop: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
     justifyContent: 'space-between',
   },
-  skillLevel: {
-    fontFamily: fonts.displayBold,
-    fontSize: 23,
-    lineHeight: 25,
+  modalName: {
+    fontFamily: fonts.semibold,
+    fontSize: 11,
     color: colors.text,
   },
-  skillName: {
+  modalValue: {
     fontFamily: fonts.semibold,
-    fontSize: 10.5,
-    color: colors.text,
-    marginTop: 9,
+    fontSize: 11,
+    color: colors.gold2,
   },
-  skillRank: {
-    fontFamily: fonts.semibold,
-    fontSize: 7,
-    letterSpacing: 1,
-    textTransform: 'uppercase',
+  modalSource: {
+    fontFamily: fonts.regular,
+    fontSize: 8.5,
+    lineHeight: 13,
+    color: colors.muted,
     marginTop: 2,
   },
-  footerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: 20,
-    paddingHorizontal: 2,
-  },
-  footerText: {
+  modalFootnote: {
     fontFamily: fonts.regular,
-    fontSize: 7.5,
+    fontSize: 8,
+    lineHeight: 12,
     color: colors.faint,
+    marginTop: 12,
   },
 });

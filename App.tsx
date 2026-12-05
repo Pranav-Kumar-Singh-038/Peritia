@@ -27,10 +27,12 @@ import { MoreScreen } from './src/screens/MoreScreen';
 import { OnboardingScreen } from './src/screens/OnboardingScreen';
 import { QuestBoardScreen } from './src/screens/QuestBoardScreen';
 import { QuestCompletionScreen } from './src/screens/QuestCompletionScreen';
+import { RiffTrainerScreen } from './src/screens/RiffTrainerScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { SkillDetailScreen } from './src/screens/SkillDetailScreen';
 import { SkillsScreen } from './src/screens/SkillsScreen';
 import { AppProvider, useApp } from './src/state/AppState';
+import { workingSkillIds } from './src/logic/progression';
 import { colors, fonts } from './src/theme';
 import type { AssessmentMode, SkillId } from './src/types';
 
@@ -44,6 +46,7 @@ type Route =
   | { name: 'finance-checkin' }
   | { name: 'add-quest' }
   | { name: 'quest-completion'; activeId: string }
+  | { name: 'riff-trainer' }
   | { name: 'badges' }
   | { name: 'settings' };
 
@@ -136,6 +139,7 @@ function AppShell() {
   const openAddQuest = () => push({ name: 'add-quest' });
   const openQuestCompletion = (activeId: string) =>
     push({ name: 'quest-completion', activeId });
+  const openRiffTrainer = () => push({ name: 'riff-trainer' });
   const openBadges = () => push({ name: 'badges' });
   const openSettings = () => push({ name: 'settings' });
 
@@ -146,12 +150,8 @@ function AppShell() {
       case 'character':
         content = (
           <CharacterScreen
-            onOpenSkill={openSkill}
             onOpenSkills={() => goTab('skills')}
-            onOpenQuests={() => goTab('quests')}
             onOpenJournal={() => goTab('journal')}
-            onOpenCheckin={openCheckin}
-            onCompleteQuest={openQuestCompletion}
           />
         );
         break;
@@ -169,6 +169,7 @@ function AppShell() {
           <QuestBoardScreen
             onCompleteQuest={openQuestCompletion}
             onAddQuest={openAddQuest}
+            onOpenSkills={() => goTab('skills')}
           />
         );
         break;
@@ -196,6 +197,7 @@ function AppShell() {
             skillId={current.skillId}
             onBack={pop}
             onAssess={(mode) => openAssessment(current.skillId, mode)}
+            onOpenRiffTrainer={current.skillId === 'guitar' ? openRiffTrainer : undefined}
           />
         );
         break;
@@ -229,6 +231,9 @@ function AppShell() {
           />
         );
         break;
+      case 'riff-trainer':
+        content = <RiffTrainerScreen onBack={pop} />;
+        break;
       case 'badges':
         content = <BadgesScreen onBack={pop} />;
         break;
@@ -247,7 +252,13 @@ function AppShell() {
         <BottomNav
           activeTab={tab}
           onChange={goTab}
-          questCount={state?.activeQuests.length ?? 0}
+          questCount={
+            state
+              ? state.activeQuests.filter(
+                  (quest) => quest.kind === 'main' || workingSkillIds(state).has(quest.skillId),
+                ).length
+              : 0
+          }
         />
       ) : null}
     </View>

@@ -10,6 +10,7 @@ export function buildActivityCounts(state: AppState): Record<string, number> {
   for (const checkin of state.dailyCheckins) add(checkin.date);
   for (const checkin of state.financeCheckins) add(checkin.createdAt.slice(0, 10));
   for (const assessment of state.assessments) add(assessment.createdAt.slice(0, 10));
+  for (const take of state.riffTakes) add(take.createdAt.slice(0, 10));
   return counts;
 }
 
@@ -22,9 +23,13 @@ export interface WeeklyPoint {
 export function weeklyXp(state: AppState): WeeklyPoint[] {
   const days = lastNDays(7);
   return days.map((day) => {
-    const value = state.completions
-      .filter((completion) => completion.completedAt.slice(0, 10) === day)
-      .reduce((sum, completion) => sum + completion.xp, 0);
+    const value =
+      state.completions
+        .filter((completion) => completion.completedAt.slice(0, 10) === day)
+        .reduce((sum, completion) => sum + completion.xp, 0) +
+      state.riffTakes
+        .filter((take) => take.createdAt.slice(0, 10) === day)
+        .reduce((sum, take) => sum + take.xpAwarded, 0);
     const date = new Date(`${day}T12:00:00`);
     return {
       key: day,
@@ -44,12 +49,20 @@ export function activityStats(state: AppState) {
   for (const checkin of state.dailyCheckins) {
     if (checkin.date >= last30) activeDays.add(checkin.date);
   }
+  for (const take of state.riffTakes) {
+    const day = take.createdAt.slice(0, 10);
+    if (day >= last30) activeDays.add(day);
+  }
   const weekStart = addDays(today, -6);
-  const weekXp = state.completions
-    .filter((completion) => completion.completedAt.slice(0, 10) >= weekStart)
-    .reduce((sum, completion) => sum + completion.xp, 0);
+  const weekXp =
+    state.completions
+      .filter((completion) => completion.completedAt.slice(0, 10) >= weekStart)
+      .reduce((sum, completion) => sum + completion.xp, 0) +
+    state.riffTakes
+      .filter((take) => take.createdAt.slice(0, 10) >= weekStart)
+      .reduce((sum, take) => sum + take.xpAwarded, 0);
   return {
-    totalQuests: state.completions.length,
+    totalQuests: state.completions.length + state.riffTakes.length,
     activeDays: activeDays.size,
     weekXp,
     assessments: state.assessments.length,

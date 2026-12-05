@@ -1,0 +1,7 @@
+{
+  "name": "riff-audio",
+  "version": "1.0.0",
+  "description": "Live microphone pitch detection for the Peritia Riff Trainer",
+  "main": "index.ts",
+  "private": true
+}

@@ -8,7 +8,7 @@ import { AppIcon } from './AppIcon';
 export type TabKey = 'character' | 'skills' | 'quests' | 'journal' | 'more';
 
 const TABS: Array<{ key: TabKey; label: string; icon: string }> = [
-  { key: 'character', label: 'Character', icon: 'user' },
+  { key: 'character', label: 'Attributes', icon: 'gauge' },
   { key: 'skills', label: 'Skills', icon: 'skills' },
   { key: 'quests', label: 'Quests', icon: 'quests' },
   { key: 'journal', label: 'Journal', icon: 'journal' },

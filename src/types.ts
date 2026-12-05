@@ -37,6 +37,72 @@ export type ActivityType =
   | 'badge'
   | 'system';
 
+export type RiffMode = 'learn' | 'perform';
+
+export type RiffTechnique = 'slide' | 'legato' | 'bend';
+
+export interface RiffNote {
+  /** Beat position from the start of the chart. Beat 0 is the first beat. */
+  startBeat: number;
+  durationBeats: number;
+  midi: number;
+  /** 1 = high e, 2 = B, 3 = G, 4 = D, 5 = A, 6 = low E. */
+  string: number;
+  fret: number;
+  technique?: RiffTechnique;
+  /** Fret the note slides from, when technique is slide. */
+  slideFrom?: number;
+  /** Fret the note slides to, when the slide crosses into the next note. */
+  slideTo?: number;
+}
+
+export interface RiffChart {
+  id: string;
+  title: string;
+  artist: string;
+  source: string;
+  tuning: string;
+  tempo: number;
+  timeSignature: [number, number];
+  difficulty: 'easy' | 'medium' | 'hard';
+  notes: RiffNote[];
+  totalBeats: number;
+  /** True for riffs recorded inside Peritia. */
+  custom?: boolean;
+  createdAt?: string;
+}
+
+export type RiffNoteGrade = 'perfect' | 'good' | 'miss' | 'wrong';
+
+export interface RiffNoteResult {
+  index: number;
+  expectedMidi: number;
+  detectedMidi?: number;
+  pitchCorrect: boolean;
+  timingMs?: number;
+  timingScore: number;
+  grade: RiffNoteGrade;
+}
+
+export interface RiffTake {
+  id: string;
+  chartId: string;
+  chartTitle: string;
+  mode: RiffMode;
+  tempo: number;
+  pitchAccuracy: number;
+  timingAccuracy: number;
+  score: number;
+  streak: number;
+  notesHit: number;
+  notesTotal: number;
+  durationMs: number;
+  calibrationMs: number;
+  xpAwarded: number;
+  noteResults: RiffNoteResult[];
+  createdAt: string;
+}
+
 export interface MetricDef {
   key: string;
   label: string;
@@ -191,6 +257,30 @@ export interface AppSettings {
   currency: string;
   hapticsEnabled: boolean;
   assessmentReminders: boolean;
+  /** Microphone latency compensation for the Riff Trainer, in milliseconds. */
+  riffCalibrationMs: number;
+  /** Riff Trainer input sensitivity, 0 (least) to 100 (most). Controls the noise gate. */
+  riffSensitivity: number;
+  /** Minimum YIN confidence (0.30–0.95) before a pitch is reported. */
+  riffMinConfidence: number;
+  /** How far detected frames may drift, in cents, while counting as the same note. */
+  riffPitchTolerance: number;
+  /** Number of agreeing frames (2–4) required before a pitch is reported. */
+  riffStabilityFrames: number;
+  /** Lowest detected frequency in Hz. */
+  riffMinFreq: number;
+  /** Highest detected frequency in Hz. */
+  riffMaxFreq: number;
+  /** Tune mode selected strings (1 = high e, 6 = low E). */
+  riffTuneStrings: number[];
+  /** Allow Tune mode to place dots on more than one string. */
+  riffTuneMulti: boolean;
+  /** Tune mode fretboard start fret (0–23). */
+  riffFretStart: number;
+  /** Tune mode fretboard end fret (1–24). */
+  riffFretEnd: number;
+  /** Last riff selected in the trainer library. */
+  riffActiveChartId: string;
 }
 
 export interface Profile {
@@ -216,6 +306,8 @@ export interface AppState {
   events: ActivityEvent[];
   streak: StreakState;
   metDemoKeys: string[];
+  riffTakes: RiffTake[];
+  customRiffs: RiffChart[];
 }
 
 export interface RankGateCriterion {

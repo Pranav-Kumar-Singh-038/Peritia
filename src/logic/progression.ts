@@ -275,3 +275,28 @@ export function rankGateSummary(gate: RankGate | null): string {
   const met = gate.criteria.filter((criterion) => criterion.met).length;
   return `${met}/${gate.criteria.length} criteria met`;
 }
+
+/**
+ * A skill is "in focus" once the user has actually started working on it:
+ * it has a baseline assessment, practice progress, a finance check-in, an
+ * active quest, or completion history. Untouched level-0 skills stay out of
+ * quest and side-quest surfaces until the user engages with them.
+ */
+export function isSkillWorking(state: AppState, skill: SkillState): boolean {
+  if (skill.assessedAt) return true;
+  if (skill.level > 0 || skill.xp > 0) return true;
+  if (skill.id === 'finance' && state.financeCheckins.length > 0) return true;
+  if (state.assessments.some((assessment) => assessment.skillId === skill.id)) return true;
+  if (state.activeQuests.some((quest) => quest.skillId === skill.id)) return true;
+  if (state.completions.some((completion) => completion.skillId === skill.id)) return true;
+  return false;
+}
+
+export function workingSkills(state: AppState): SkillState[] {
+  return state.skills.filter((skill) => isSkillWorking(state, skill));
+}
+
+export function workingSkillIds(state: AppState): Set<SkillId> {
+  return new Set(workingSkills(state).map((skill) => skill.id));
+}
+

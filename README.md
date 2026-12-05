@@ -5,8 +5,8 @@
 
 Peritia is a personal life-RPG that turns real-world skill development into a character sheet. Every skill has a 0–100 proficiency level, ten ranks, a metric profile, quests, and optional evidence. Practice earns XP, but rank gates require you to demonstrate the metrics.
 
-**Status:** v1 implemented — Android release APK built and verified  
-**Last updated:** 2026-11-22
+**Status:** v1 implemented — Android release APK built; Riff Trainer added and device-tested on a Pixel 9a
+**Last updated:** 2026-11-27
 
 ---
 
@@ -128,6 +128,7 @@ In scope for v1:
 - Journal and history
 - Finance metric skill
 - JSON export/import
+- Guitar Riff Trainer: monophonic live pitch, Learn/Perform modes, one transcribed chart
 
 Out of scope for v1:
 
@@ -142,6 +143,8 @@ Out of scope for v1:
 - Monetization
 - Wearables and health-platform integrations
 - Web app
+- Polyphonic chord recognition and strummed-chord scoring
+- MIDI import (charts are bundled and transcribed by hand in v1)
 
 ### Technology
 
@@ -160,6 +163,7 @@ Out of scope for v1:
 | Icons | `lucide-react-native` |
 | Fonts | Sora (UI) and Fraunces (display) via `@expo-google-fonts` |
 | Haptics | `expo-haptics` |
+| Live pitch input | Local Expo native module: Android `AudioRecord` + YIN pitch tracking, on-device only; runtime detection thresholds configurable from Tune mode |
 | Reminders | In-app 90-day re-assessment reminders (no push notifications) |
 | File export/import | `expo-file-system`, `expo-sharing`, `expo-document-picker` |
 | Styling | Custom `StyleSheet` theme tokens in `src/theme.ts` |
@@ -350,6 +354,7 @@ Eight attributes. They are **derived summaries**, not directly grindable.
 Rules:
 
 - Attributes display as rounded, clamped 0–100 scores in v1.
+- The Attributes tab has a small (i) explainer listing each attribute's current value and its exact sources.
 - No separate attribute levels in v1.
 - Weights are fixed in `src/logic/attributes.ts`; editing UI is deferred.
 - Finance is a standalone skill card; it contributes to Discipline through check-in consistency.
@@ -374,12 +379,14 @@ Rules:
 
 ### Side quests
 
-- Multiple active at once.
+- Multiple active at once, but **hidden by default**.
+- Only side quests for skills the user is **working on** are visible. A skill enters focus when it has a baseline assessment, practice progress, a finance check-in, an active quest, or completion history.
+- The Quest board has a **My skills / All skills** scope switch. “My skills” is the default; “All skills” is an explicit opt-in.
 - Repeatable practice and support tasks.
 - Award practice XP.
 - Can target a specific skill metric.
 - Can be completed without a rank gate.
-- 33 curated side quests ship in v1; three are active on a fresh character.
+- 33 curated side quests ship in v1. A fresh character starts with **zero** active side quests.
 - Finance side quests are milestones with 0 XP.
 
 ### Quest sources
@@ -546,13 +553,15 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 |---|---|
 | `version` | Document version (`1`) |
 | `profile` | Name, character title, creation date, onboarding flag, demo flag |
-| `settings` | Currency, haptics, re-assessment reminders |
+| `settings` | Currency, haptics, re-assessment reminders, Riff Trainer calibration, detection thresholds, active riff, and Tune mode multi-string/fretboard view |
 | `skills` | All nine skill definitions and states with embedded metrics, scores, level, XP, assessment date |
 | `activeSkillIds` | Planned v1.1: IDs of the skills the user has chosen to track; empty on a fresh character |
 | `activeQuests` | Current main and side quests, including step progress |
 | `customQuests` | User-created quest definitions |
 | `completions` | Quest completion history, notes, text evidence, XP, demo key |
 | `assessments` | Initial, re-assessment, and rank-trial history |
+| `riffTakes` | Riff Trainer takes: chart, mode, pitch/timing accuracy, score, per-note results, XP awarded |
+| `customRiffs` | User-recorded riff charts: notes, tempo, title, standard tuning, created date |
 | `financeCheckins` | Monthly finance snapshots and computed scores |
 | `dailyCheckins` | Sleep, nutrition, mood, and energy by date |
 | `earnedBadges` | Badge ID, earned timestamp, optional skill ID |
@@ -600,12 +609,12 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 | # | Screen | File | Purpose |
 |---|---|---|---|
 | 1 | Onboarding | `OnboardingScreen.tsx` | Name, currency, fresh or demo character |
-| 2 | Character | `CharacterScreen.tsx` | Radar, level, rank, main quest, side quests, top skills, streak, due reminders |
-| 3 | Skills | `SkillsScreen.tsx` | All nine skills with level, rank, metric score, progress |
+| 2 | Attributes (Character tab) | `CharacterScreen.tsx` | Character identity, level, rank, radar, eight derived attributes, and an (i) explainer for how each attribute grows. No skills, quests, or check-ins. |
+| 3 | Skill Atlas (Skills tab) | `SkillsScreen.tsx` | Albion-style radial skill tree: category hubs, nine skill nodes, rank pips/progress rings, pan/zoom, selection detail, and roster fallback |
 | 4 | Skill detail | `SkillDetailScreen.tsx` | Metrics, rank gate, quests, history, re-assess |
 | 5 | Finance detail | `FinanceDetailScreen.tsx` | Finance score, ladder, gate, check-in history |
 | 6 | Assessment | `AssessmentScreen.tsx` | Initial assessment, re-assessment, rank trial |
-| 7 | Quest board | `QuestBoardScreen.tsx` | Main quest, active side quests, available quests |
+| 7 | Quest board | `QuestBoardScreen.tsx` | Main quest plus side quests scoped to skills in focus, with an All skills opt-in |
 | 8 | Quest completion | `QuestCompletionScreen.tsx` | Log attempt, notes, evidence, result |
 | 9 | Add quest | `AddQuestScreen.tsx` | Custom side quest with skill, difficulty, secondary credit |
 | 10 | Journal | `JournalScreen.tsx` | Heatmap, weekly XP, stats, timeline |
@@ -614,14 +623,42 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 | 13 | Settings | `SettingsScreen.tsx` | Name, currency, haptics, reminders, export/import, demo/reset |
 | 14 | Daily check-in | `DailyCheckinScreen.tsx` | Sleep, nutrition, mood, energy |
 | 15 | Finance check-in | `FinanceCheckinScreen.tsx` | Monthly finance values and score preview |
+| 16 | Riff Trainer | `RiffTrainerScreen.tsx` | Live guitar pitch trainer: mic check, calibration, Learn/Perform/Tune modes, multi-string fretboard, riff library, note-by-note recorder, results |
 
 ### Navigation
 
-- Five tabs: Character, Skills, Quests, Journal, More.
+- Five tabs: Attributes, Skills, Quests, Journal, More.
+- The Attributes tab is the first screen and is deliberately limited to the character summary and derived attributes.
+- The Skills tab is the Skill Atlas; skill detail remains a stack route above the tabs.
+- Side quests are not shown on the Attributes screen. The Quest board defaults to side quests for skills in focus.
 - Detail flows are stack routes above the tabs.
 - The stack is custom state in `App.tsx`; there is no router library.
-- Android back pops the stack, then returns to the Character tab, then exits.
+- Android back pops the stack, then returns to the Attributes tab, then exits.
 - Full-screen flows are used instead of native modal sheets for reliability.
+
+### Riff Trainer (Guitar)
+
+The Guitar skill exposes a live **Riff Trainer** from its detail screen. It is a monophonic pitch-and-timing trainer, not a polyphonic chord recognizer.
+
+- **Chart:** “Ek Haseena Thi” lead line, transcribed by hand from the supplied Soundslice TAB screenshot. 24 bars, 4/4, 100 BPM, 90 notes on the high e, B, and G strings. Rhythm is simplified to one attack per beat so timing can be measured on a steady grid. Slides accept either endpoint.
+- **Input:** a local Expo native module (`modules/riff-audio`) records with Android `AudioRecord`, detects pitch with YIN, waits for stable pitch frames after each onset, segments notes, and emits Expo events. Audio is processed on-device and never uploaded.
+- **Learn mode:** the chart waits for the correct pitch. A reference tone and a skip control are available. Score is pitch accuracy.
+- **Perform mode:** four-beat count-in, then the line scrolls at the chart tempo. Pitch is 65% of the score, timing 35%. Timing is averaged across every chart note, so misses reduce it. A miss is recorded when a note is not played inside the hit window.
+- **Tune mode:** a third trainer mode with a live six-string fretboard. The player selects one string, or enables multi-string dots and selects several, and the detected pitch appears as a dot at each selected string's fret with the note name, position, cents, frequency, confidence, and input level. A **Hold** control freezes the current note while settings are adjusted. The displayed note only switches after a new pitch persists, so transient noise does not make it flicker. The fretboard defaults to 0–24 and supports presets plus a custom start/end range. Detection controls cover input sensitivity (noise gate), minimum confidence, pitch tolerance, stable frames, and frequency range; settings persist and apply to Learn and Perform mode.
+- **Riff library:** bundled charts plus custom riffs recorded on the device. The active riff is selected from the trainer lobby, shown in the hero, and remembered across sessions. Custom riffs are marked Custom and can be deleted; the bundled chart cannot.
+- **Record a riff:** open the recorder from the library, play notes one at a time into the mic, pause/resume capture, undo or delete individual notes, name the riff, set 60–180 BPM, and save it to the library. Each note is auto-placed at its lowest available fret in standard tuning and the riff uses one note per beat.
+- **Tile feedback:** chart tiles use the lane colour. A correctly played note briefly flashes as a faded light-grey tile at the hit line in both Learn and Perform modes, confirming the hit before it clears.
+- **Calibration:** `settings.riffCalibrationMs` compensates for Android input latency. Default 80 ms; adjustable in 10 ms steps from the trainer lobby.
+- **XP:** 10 XP for Learn and 15 XP for Perform, awarded once per chart per day. Takes also write a Journal event and count toward weekly XP and active days.
+- **No automatic certification:** riff takes are practice evidence only. Rank changes still require a metric re-assessment or rank trial.
+
+Current limits:
+
+- One bundled chart; no MIDI or MusicXML import.
+- Monophonic single-note lines only; strummed chords and polyphonic transcription are deferred.
+- The pitch matcher requires exact semitones (with slide endpoints accepted). Bends and vibrato are not scored.
+- The chart rhythm is a practice simplification, not a note-for-note transcription of the recording.
+- Custom riffs are recorded monophonically at one note per beat and auto-placed at the lowest available fret; exact string/fret and rhythm are not captured.
 
 ### Mockup status
 
@@ -649,6 +686,7 @@ The per-screen HTML mockup gate was superseded after the Character mockup was ap
 | 6 — History and backup | Complete | Journal, heatmap, badges, export/import, in-app reminders |
 | 7 — Polish | Complete | Haptics, empty states, toasts, loading, Android back handling |
 | 8 — Release build | Complete | Signed standalone APK built; on-device smoke test pending |
+| 9 — Riff Trainer | Complete | Live mic trainer, 90-note chart, Learn/Perform; debug APK installed and tested on a Pixel 9a |
 
 ### Release build (Android)
 
@@ -721,7 +759,23 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 - Alignment: `zipalign` verification passes.
 - ABI coverage: ARM64, ARMv7, x86, and x86_64 native libraries present.
 - SHA-256: `405666da64cd137d35f6793e422209117ea14da220b373cb7482852adce7cb6d`.
-- On-device smoke test: pending until the phone is reconnected.
+- Debug APK with Riff Trainer: **built successfully** on 2026-11-25 (`:app:assembleDebug`, 1m 35s incremental). The local `riff-audio` Expo module is autolinked and its Kotlin/`AudioRecord`/YIN code compiles into the APK. Artifact: `android/app/build/outputs/apk/debug/app-debug.apk` (debug builds load JS from Metro; use `npm run android` when testing).
+- Tune mode / library build: `:riff-audio:compileDebugKotlin` and `:app:assembleDebug` pass after adding the runtime `configure` function, multi-string Tune mode, riff library, and note-by-note recorder. The debug APK was rebuilt on 2026-11-27; on-device testing of the new Tune mode, multi-string dots, and recorder is still pending.
+- Metro bundle: `npx expo export --platform android` succeeds (2,986 modules, 4.8 MB Hermes bundle), confirming the trainer screen and native-module wrapper resolve at runtime.
+- Riff Trainer chart: 90 notes across the high e, B, and G strings; bar 20 corrected to four G-string notes and bar 23 corrected to B7→B5.
+- Riff Trainer on-device test: **passed on a Pixel 9a** (Android 17, 1080×2424) on 2026-11-26. The debug APK installed, the mic permission was granted, and Metro loaded the trainer over `adb reverse`.
+  - Input check: level meter tracked host-speaker tones; E4 (test tone) and G5 (784 Hz) were detected and cleared when the tone stopped.
+  - Learn mode: G5 advanced the first note, G5 was rejected with a WRONG judgement when F#5 was expected, Hear played a 3-second reference tone, and Skip advanced the chart.
+  - Learn completion: the remaining notes were skipped to reach results; the take saved with pitch accuracy, note review, a +10 XP toast, and “+10 XP to Guitar”.
+  - Perform mode: the four-beat count-in showed 3→2→1, the line started on beat one, and a synchronized eight-note phrase produced three pitch matches with late timing (pitch 3%, timing 1%).
+  - Timing calibration check: raising input calibration to 160 ms made the same phrase score 6 PERFECT (pitch 7%, timing 6%, best streak 5), confirming the good/perfect grading path. Calibration was reset to the 80 ms default afterward.
+  - Daily XP cap: later takes saved with “Daily XP already claimed” and 0 XP; the Journal showed the Learn event with +10 XP, 10 XP for the week, and a 1-day streak.
+  - Calibration: 80→90→80 ms with the +/− controls, persisted as “Settings updated.”
+  - Results: Play again restarted the count-in; quitting mid-run returned to the lobby with the mic still on. Recent takes and “Personal best · 2” appeared in both the lobby and the Guitar detail screen.
+  - Test input was host-speaker tones rather than a real guitar; a play-through with an actual guitar is still recommended.
+- Results copy: pitch-matched notes that fall outside the good timing window are shown as “pitches matched” rather than “notes hit”, avoiding a contradiction with the MISSED timing chip.
+- The existing `dist/Peritia-1.0.0.apk` predates the Riff Trainer; rebuild the release before sideloading a standalone APK with the trainer.
+- On-device smoke test: Riff Trainer flow verified; the broader app smoke test remains pending.
 
 ### MVP acceptance criteria
 
@@ -735,7 +789,7 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 - Badges can be earned — implemented.
 - JSON export and import — implemented.
 - Re-assessment can adjust level or rank — implemented.
-- Full flow verified on an Android device — pending.
+- Riff Trainer flow verified on an Android device — complete; broader full-flow verification pending.
 
 ---
 
@@ -805,6 +859,25 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 | 2026-11-22 | Skill Atlas is display-only | Accepted | Albion-style radial map planned for v1.2; no unlock, respec, or new XP mechanics |
 | 2026-11-22 | Albion Destiny Board is a layout reference only | Accepted | Research notes in section 15; no assets or mechanics copied |
 | 2026-11-22 | Backlog section added to README | Accepted | Bugs and future features tracked with IDs, expected behavior, and acceptance criteria |
+| 2026-11-25 | Guitar Riff Trainer scoped as monophonic pitch + timing | Accepted | No polyphonic chord recognition in v1; one note at a time with a live mic |
+| 2026-11-25 | Live audio uses a local Expo native module | Accepted | Android `AudioRecord` + YIN in `modules/riff-audio`; no cloud audio and no extra JS audio dependency |
+| 2026-11-25 | First chart transcribed from the supplied Soundslice screenshot | Accepted | “Ek Haseena Thi” lead line, 24 bars, 90 notes, high e/B/G, 100 BPM; MIDI export was unavailable |
+| 2026-11-25 | Riff charts use a steady one-attack-per-beat grid | Accepted | Keeps timing measurable; the original performance is freer than the trainer grid |
+| 2026-11-25 | Riff Trainer awards practice XP only | Accepted | 10 Learn / 15 Perform once per chart per day; takes never certify a rank |
+| 2026-11-25 | Riff Trainer renders only the strings used by the chart | Accepted | Three lanes for the first chart; the lane renderer expands to six strings |
+| 2026-11-25 | Riff timing accuracy is diluted by missed notes | Accepted | Timing is summed across every chart note, so a partial run cannot score highly on timing alone |
+| 2026-11-25 | Riff note onsets wait for stable pitch frames | Accepted | Avoids committing to noisy pick transients; the original attack timestamp is preserved |
+| 2026-11-26 | Riff Trainer device-tested on a Pixel 9a | Verified | Debug APK installed; mic, Learn, Perform, count-in, calibration, results, daily XP cap, and Journal integration passed |
+| 2026-11-26 | Perform results report “pitches matched” | Accepted | A pitch-correct note outside the good timing window still counts toward pitch accuracy but is not a clean “note hit” |
+| 2026-11-27 | Riff Trainer tiles flash on correct hits | Accepted | Correctly played notes briefly show a faded light-grey tile at the hit line in Learn and Perform modes; base tiles use a stronger lane tint |
+| 2026-11-27 | Riff Trainer Tune mode added | Accepted | Third mode opens a live six-string fretboard with manual string selection, note name/position/cents readout, 0–24 default range with presets and custom start/end |
+| 2026-11-27 | Riff detection thresholds are runtime-configurable | Accepted | Native `riff-audio` module exposes noise gate, confidence, stability frames, pitch tolerance, and frequency range; settings persist in `AppState.settings` and apply on-device |
+| 2026-11-27 | Tune mode stability pass | Accepted | Fixed-height readouts and status area, pitch-switch hysteresis, and a Hold control to freeze the note keep the screen still while adjusting settings |
+| 2026-11-27 | Tune mode multi-string dots | Accepted | A multi-string toggle allows several selected strings; one dot is drawn per selected string at the detected pitch's fret |
+| 2026-11-27 | Custom riff library and recorder | Accepted | Bundled and custom riffs share one library; the active riff persists in settings. A custom riff is recorded note by note from the live mic, one note per beat, auto-placed at the lowest available fret, with pause/undo/delete, title, and tempo controls |
+| 2026-12-05 | Attributes-first dashboard | Accepted | The first screen shows identity, level, rank, radar, and the eight derived attributes only. Skills, quests, and check-ins were removed from it; a small (i) opens a growth explainer |
+| 2026-12-05 | Side quests are opt-in and skill-scoped | Accepted | Side quests are hidden by default. Only skills in focus surface them; the Quest board defaults to My skills and offers an All skills switch. Fresh characters start with zero active side quests |
+| 2026-12-05 | Skill Atlas implemented as the Skills tab | Accepted | Albion-style radial board with category hubs, progress rings, rank-trial markers, pan, zoom controls, selection detail, and a roster fallback. Display-only; no unlock or respec mechanics |
 
 ---
 
@@ -813,6 +886,15 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 These are intentionally unresolved and should be recorded here until decided.
 
 - Exact rubric wording for every metric in every skill.
+- Whether the Riff Trainer should support a free-play / no-scoring mode.
+- Whether Tune mode should auto-detect the played string instead of manual string selection.
+- Whether detection thresholds should have separate presets per trainer mode.
+- Whether the riff recorder should preserve the exact played string/fret instead of auto-placement.
+- Whether custom riffs should support rhythmic durations and rests beyond one note per beat.
+- Whether custom riffs should be editable after saving, beyond delete and re-record.
+- How strummed chords should be detected and scored (polyphonic transcription, chroma matching, or chord templates).
+- Whether future charts should be hand-transcribed, imported from MIDI/MusicXML, or both.
+- Whether calibration should become an automatic loopback wizard instead of manual millisecond steps.
 - Exact metric weights per skill.
 - Exact attribute weights after first use.
 - XP curve tuning after the first month.
@@ -894,7 +976,7 @@ Acceptance criteria:
 
 | ID | Feature | Target | Status |
 |---|---|---|---|
-| FEAT-001 | Skill Atlas — display-only Albion-style proficiency map | v1.2 (proposed) | Researched; spec below |
+| FEAT-001 | Skill Atlas — display-only Albion-style proficiency map | v1.1 | Implemented in `src/components/SkillAtlas.tsx` |
 | FEAT-002 | Skill selection and active-skill management | v1.1 | Planned with BUG-001 and BUG-002 |
 | FEAT-003 | Custom skills beyond the nine curated skills | v1.2+ | Open decision |
 
@@ -942,6 +1024,14 @@ Acceptance criteria:
 - Tapping a node opens the correct skill detail.
 - Pan and zoom stay smooth with nine skills and ninety rank pips.
 - No progression state can be changed from the map.
+
+Implementation status (2026-12-05):
+
+- Shipped in `src/components/SkillAtlas.tsx`; the Skills tab is now the atlas.
+- Center character node, five category hubs, nine skill nodes, solid active paths, dashed inactive paths, progress rings, rank-trial markers, and a tap-to-inspect detail card.
+- Drag to pan, 100–180% zoom controls, and a Center reset. Pinch zoom is deferred because the project does not include `react-native-gesture-handler`.
+- “All 9 / In focus” scope switch plus a roster list fallback for accessibility.
+- Side quests and the Quest board use the same “in focus” definition (assessed, progressed, check-in, active quest, or completion history).
 
 ### Albion Destiny Board research
 
