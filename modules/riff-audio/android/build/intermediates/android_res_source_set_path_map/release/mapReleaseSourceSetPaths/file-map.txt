@@ -1,9 +1,0 @@
-expo.modules.riffaudio.riff-audio-pngs-0 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/build/generated/res/pngs/release
-expo.modules.riffaudio.riff-audio-updated_navigation_xml-1 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/build/generated/updated_navigation_xml/release
-expo.modules.riffaudio.riff-audio-mergeReleaseResources-2 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/build/intermediates/incremental/release/mergeReleaseResources/merged.dir
-expo.modules.riffaudio.riff-audio-mergeReleaseResources-3 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/build/intermediates/incremental/release/mergeReleaseResources/stripped.dir
-expo.modules.riffaudio.riff-audio-release-4 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/build/intermediates/merged_res/release/mergeReleaseResources
-expo.modules.riffaudio.riff-audio-release-5 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/build/intermediates/packaged_res/release/packageReleaseResources
-expo.modules.riffaudio.riff-audio-main-6 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/src/main/res
-expo.modules.riffaudio.riff-audio-release-7 /home/pranav/Desktop/Programming/Peritia/modules/riff-audio/android/src/release/res
-gradleHome-0 /home/pranav/.gradle
