@@ -27,6 +27,7 @@ import { MoreScreen } from './src/screens/MoreScreen';
 import { OnboardingScreen } from './src/screens/OnboardingScreen';
 import { QuestBoardScreen } from './src/screens/QuestBoardScreen';
 import { QuestCompletionScreen } from './src/screens/QuestCompletionScreen';
+import { RecentNutritionScreen } from './src/screens/RecentNutritionScreen';
 import { RiffTrainerScreen } from './src/screens/RiffTrainerScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { SkillDetailScreen } from './src/screens/SkillDetailScreen';
@@ -43,6 +44,7 @@ type Route =
   | { name: 'finance' }
   | { name: 'assessment'; skillId: SkillId; mode: AssessmentMode }
   | { name: 'daily-checkin' }
+  | { name: 'recent-nutrition' }
   | { name: 'finance-checkin' }
   | { name: 'add-quest' }
   | { name: 'quest-completion'; activeId: string }
@@ -135,6 +137,7 @@ function AppShell() {
   const openAssessment = (skillId: SkillId, mode: AssessmentMode) =>
     push({ name: 'assessment', skillId, mode });
   const openCheckin = () => push({ name: 'daily-checkin' });
+  const openRecentNutrition = () => push({ name: 'recent-nutrition' });
   const openFinanceCheckin = () => push({ name: 'finance-checkin' });
   const openAddQuest = () => push({ name: 'add-quest' });
   const openQuestCompletion = (activeId: string) =>
@@ -182,6 +185,7 @@ function AppShell() {
             onOpenBadges={openBadges}
             onOpenFinance={openFinance}
             onOpenCheckin={openCheckin}
+            onOpenRecentNutrition={openRecentNutrition}
             onOpenSettings={openSettings}
           />
         );
@@ -215,6 +219,9 @@ function AppShell() {
         break;
       case 'daily-checkin':
         content = <DailyCheckinScreen onBack={pop} />;
+        break;
+      case 'recent-nutrition':
+        content = <RecentNutritionScreen onBack={pop} />;
         break;
       case 'finance-checkin':
         content = <FinanceCheckinScreen onBack={pop} />;

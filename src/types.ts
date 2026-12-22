@@ -72,7 +72,7 @@ export interface RiffChart {
   createdAt?: string;
 }
 
-export type RiffNoteGrade = 'perfect' | 'good' | 'miss' | 'wrong';
+export type RiffNoteGrade = 'perfect' | 'good' | 'late' | 'miss' | 'wrong';
 
 export interface RiffNoteResult {
   index: number;
@@ -231,6 +231,31 @@ export interface DailyCheckin {
   createdAt: string;
 }
 
+export type NutritionReceiptOperation = 'upsert' | 'delete';
+
+export interface NutritionDailyReceipt {
+  v: 1;
+  id: string;
+  sourceApp: string;
+  sourceRecordIds?: string[];
+  dedupeKey: string;
+  kind: 'nutrition.daily';
+  occurredAt: string;
+  localDate: string;
+  recordedAt: string;
+  /** Numeric totals keyed by canonical output name. Field names carry their units. */
+  payload: Record<string, number>;
+  provenance?: {
+    source?: string;
+    sourceDbSchema?: number;
+    aggregation?: string;
+    [key: string]: string | number | boolean | undefined;
+  };
+  /** Delete tombstones suppress older out-of-order upserts. */
+  deleted?: boolean;
+  operation?: NutritionReceiptOperation;
+}
+
 export interface EarnedBadge {
   id: string;
   earnedAt: string;
@@ -281,6 +306,8 @@ export interface AppSettings {
   riffFretEnd: number;
   /** Last riff selected in the trainer library. */
   riffActiveChartId: string;
+  /** Chosen practice tempo (BPM, 30–200) per riff chart ID. */
+  riffTempos: Record<string, number>;
 }
 
 export interface Profile {
@@ -302,6 +329,7 @@ export interface AppState {
   assessments: Assessment[];
   financeCheckins: FinanceCheckin[];
   dailyCheckins: DailyCheckin[];
+  nutritionReceipts: NutritionDailyReceipt[];
   earnedBadges: EarnedBadge[];
   events: ActivityEvent[];
   streak: StreakState;

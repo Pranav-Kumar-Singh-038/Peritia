@@ -5,8 +5,8 @@
 
 Peritia is a personal life-RPG that turns real-world skill development into a character sheet. Every skill has a 0–100 proficiency level, ten ranks, a metric profile, quests, and optional evidence. Practice earns XP, but rank gates require you to demonstrate the metrics.
 
-**Status:** v1 implemented — Android release APK built; Riff Trainer added and device-tested on a Pixel 9a
-**Last updated:** 2026-11-27
+**Status:** v1 implemented — Android release APK built; Riff Trainer timed Learn/Perform grid, practice tempo, and scored results device-tested on a Pixel 9a
+**Last updated:** 2026-12-22
 
 ---
 
@@ -25,7 +25,7 @@ This README is the **source of truth** for the project.
 
 1. Update this README before or alongside any product, design, or technical change.
 2. Implement the change in `App.tsx` and `src/`.
-3. Run `npm run typecheck` and `npx expo-doctor`.
+3. Run `npm run typecheck`, `npm test`, and `npx expo-doctor`.
 4. Build and test the Android app.
 5. Append any new decision to the Decision Log.
 
@@ -167,7 +167,7 @@ Out of scope for v1:
 | Reminders | In-app 90-day re-assessment reminders (no push notifications) |
 | File export/import | `expo-file-system`, `expo-sharing`, `expo-document-picker` |
 | Styling | Custom `StyleSheet` theme tokens in `src/theme.ts` |
-| Testing | TypeScript check + `expo-doctor`; automated test suite not yet added |
+| Testing | TypeScript check + `expo-doctor`; focused pure-logic tests (`npm test`, Node test runner + `tsx`); no React Native component test framework |
 | Backend | None in v1 |
 | Build | Local Expo prebuild + Gradle release build; no EAS dependency |
 
@@ -553,7 +553,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 |---|---|
 | `version` | Document version (`1`) |
 | `profile` | Name, character title, creation date, onboarding flag, demo flag |
-| `settings` | Currency, haptics, re-assessment reminders, Riff Trainer calibration, detection thresholds, active riff, and Tune mode multi-string/fretboard view |
+| `settings` | Currency, haptics, re-assessment reminders, Riff Trainer calibration, detection thresholds, active riff, per-riff practice tempos (`riffTempos`), and Tune mode multi-string/fretboard view |
 | `skills` | All nine skill definitions and states with embedded metrics, scores, level, XP, assessment date |
 | `activeSkillIds` | Planned v1.1: IDs of the skills the user has chosen to track; empty on a fresh character |
 | `activeQuests` | Current main and side quests, including step progress |
@@ -564,6 +564,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 | `customRiffs` | User-recorded riff charts: notes, tempo, title, standard tuning, created date |
 | `financeCheckins` | Monthly finance snapshots and computed scores |
 | `dailyCheckins` | Sleep, nutrition, mood, and energy by date |
+| `nutritionReceipts` | Persisted `nutrition.daily` receipts keyed by `dedupeKey`; corrected versions replace older versions, `recordedAt` resolves out-of-order imports, delete tombstones suppress older upserts, explicitly recorded zeros remain distinct from omitted fields, and `deleted` records are retained |
 | `earnedBadges` | Badge ID, earned timestamp, optional skill ID |
 | `events` | Activity timeline used by the Journal |
 | `streak` | Current streak, longest streak, last active date |
@@ -573,8 +574,10 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 
 - **Skills and metrics** are embedded in `skills`; curated defaults come from `src/data/skills.ts`.
 - **Rank gates** are derived at runtime from the skill state and `metDemoKeys`; they are not stored.
+- **`mergeReceipts`** is a pure idempotent merge in `src/logic/nutritionReceipts.ts`, also exposed by `AppProvider`. It replaces corrected `nutrition.daily` records by `dedupeKey`, keeps newest `recordedAt`, accepts `deleted` / `operation: 'delete'` tombstones, and does not shallow-merge corrected payloads. `mergeReceipts` is separate from full-state `importState`, which replaces an entire character.
 - **Curated quests** live in `src/data/quests.ts`; custom quests live in `customQuests`.
 - **Attributes, character level, rank labels, reminders, and badge eligibility** are derived on render.
+- **Recent Nutrition** is derived on render from persisted `nutritionReceipts`; no separate cached totals are stored. Vitality is unchanged.
 - **Badge definitions** live in `src/data/badges.ts`; only earned badges are persisted.
 - **Evidence** is a text receipt stored on the completion. No files or URIs are attached in v1.
 
@@ -624,6 +627,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 | 14 | Daily check-in | `DailyCheckinScreen.tsx` | Sleep, nutrition, mood, energy |
 | 15 | Finance check-in | `FinanceCheckinScreen.tsx` | Monthly finance values and score preview |
 | 16 | Riff Trainer | `RiffTrainerScreen.tsx` | Live guitar pitch trainer: mic check, calibration, Learn/Perform/Tune modes, multi-string fretboard, riff library, note-by-note recorder, results |
+| 17 | Recent Nutrition | `RecentNutritionScreen.tsx` | Recently recorded `nutrition.daily` receipts, source, known + additional numeric fields, units, local dates, explicit zeros, missing (`—`), corrections, tombstones, and no Vitality scoring changes |
 
 ### Navigation
 
@@ -642,8 +646,10 @@ The Guitar skill exposes a live **Riff Trainer** from its detail screen. It is a
 
 - **Chart:** “Ek Haseena Thi” lead line, transcribed by hand from the supplied Soundslice TAB screenshot. 24 bars, 4/4, 100 BPM, 90 notes on the high e, B, and G strings. Rhythm is simplified to one attack per beat so timing can be measured on a steady grid. Slides accept either endpoint.
 - **Input:** a local Expo native module (`modules/riff-audio`) records with Android `AudioRecord`, detects pitch with YIN, waits for stable pitch frames after each onset, segments notes, and emits Expo events. Audio is processed on-device and never uploaded.
-- **Learn mode:** the chart waits for the correct pitch. A reference tone and a skip control are available. Score is pitch accuracy.
-- **Perform mode:** four-beat count-in, then the line scrolls at the chart tempo. Pitch is 65% of the score, timing 35%. Timing is averaged across every chart note, so misses reduce it. A miss is recorded when a note is not played inside the hit window.
+- **Practice tempo:** Learn and Perform share a saved practice tempo per riff, adjustable from 30 to 200 BPM in 5 BPM steps with a slider and 30/60/90/120 presets. Start slow at 30 BPM and step up toward 120 BPM or higher; the chart's own tempo remains the library reference. Each take stores the tempo it was played at.
+- **Learn mode:** four-beat count-in, then guided practice on the beat grid at the selected practice tempo. The line keeps moving when a note is late, wrong, or missed instead of stopping; each note is tracked, and the take ends with a score out of 100 (pitch 65% / timing 35%). A reference tone for the current note and a skip control are available. A skip counts as a missed note.
+- **Perform mode:** four-beat count-in, then the full line scrolls on the grid at the selected practice tempo. Pitch is 65% of the score, timing 35%. Timing is averaged across every chart note, so misses reduce it. A miss is recorded when a note is not played inside the hit window.
+- **Note tracking:** PERFECT (≤70 ms) and GOOD (≤160 ms) require the correct pitch inside the timing window. Correct pitches outside the good window within the late window are tracked as LATE; wrong pitches inside the wrong window as WRONG; notes never heard as MISSED. Results break down each grade and list notes to clean up.
 - **Tune mode:** a third trainer mode with a live six-string fretboard. The player selects one string, or enables multi-string dots and selects several, and the detected pitch appears as a dot at each selected string's fret with the note name, position, cents, frequency, confidence, and input level. A **Hold** control freezes the current note while settings are adjusted. The displayed note only switches after a new pitch persists, so transient noise does not make it flicker. The fretboard defaults to 0–24 and supports presets plus a custom start/end range. Detection controls cover input sensitivity (noise gate), minimum confidence, pitch tolerance, stable frames, and frequency range; settings persist and apply to Learn and Perform mode.
 - **Riff library:** bundled charts plus custom riffs recorded on the device. The active riff is selected from the trainer lobby, shown in the hero, and remembered across sessions. Custom riffs are marked Custom and can be deleted; the bundled chart cannot.
 - **Record a riff:** open the recorder from the library, play notes one at a time into the mic, pause/resume capture, undo or delete individual notes, name the riff, set 60–180 BPM, and save it to the library. Each note is auto-placed at its lowest available fret in standard tuning and the riff uses one note per beat.
@@ -878,6 +884,9 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 | 2026-12-05 | Attributes-first dashboard | Accepted | The first screen shows identity, level, rank, radar, and the eight derived attributes only. Skills, quests, and check-ins were removed from it; a small (i) opens a growth explainer |
 | 2026-12-05 | Side quests are opt-in and skill-scoped | Accepted | Side quests are hidden by default. Only skills in focus surface them; the Quest board defaults to My skills and offers an All skills switch. Fresh characters start with zero active side quests |
 | 2026-12-05 | Skill Atlas implemented as the Skills tab | Accepted | Albion-style radial board with category hubs, progress rings, rank-trial markers, pan, zoom controls, selection detail, and a roster fallback. Display-only; no unlock or respec mechanics |
+| 2026-12-10 | FitBook read-only nutrition receipt adapter | Accepted | `src/logic/fitBookImport.ts` ports FitBook `mealAwareFieldExpr`, unit conversion, schema-v61 nutrition fields, local-day grouping, and `nutrition.daily` receipts. Verified against synthetic FitBook-shaped SQLite. Persistence, merge, UI, shadow scoring, and Vitality integration remain open |
+| 2026-12-10 | Phase 1 persisted nutrition receipts + recent display | Accepted | Added backward-compatible `nutritionReceipts`, pure `mergeReceipts`, `AppProvider.mergeReceipts`, `RecentNutritionScreen`, source `dedupeKey`, `recordedAt`, `sourceApp`, `localDate`, `payload`, `sourceRecordIds`, `provenance`, corrections, tombstones, omitted-vs-zero preservation, 14-day recency, tests. No Vitality or rank-gate scoring changed; automatic source sync not added |
+| 2026-12-22 | Riff Trainer Learn mode runs on a timed grid | Accepted | Superseded the waiting Learn mode: Learn and Perform both use a four-beat count-in and the selected practice tempo; late, wrong, and missed notes are tracked without stopping, and every take scores out of 100 (pitch 65% / timing 35%). Practice tempo is stored per riff (`settings.riffTempos`, 30–200 BPM) |
 
 ---
 
@@ -979,6 +988,7 @@ Acceptance criteria:
 | FEAT-001 | Skill Atlas — display-only Albion-style proficiency map | v1.1 | Implemented in `src/components/SkillAtlas.tsx` |
 | FEAT-002 | Skill selection and active-skill management | v1.1 | Planned with BUG-001 and BUG-002 |
 | FEAT-003 | Custom skills beyond the nine curated skills | v1.2+ | Open decision |
+| FEAT-004 | FitBook read-only nutrition receipts | v1.1 | FitBook SQLite query + `nutrition.daily` adapter, persisted `nutritionReceipts`, pure `mergeReceipts`, Recent Nutrition, corrections/deletions, dedupe, ordering, missing-vs-zero, tests; Vitality unchanged. Automatic FitBook import + source sync reconciliation not wired |
 
 #### FEAT-001 — Skill Atlas (display-only proficiency map)
 

@@ -221,8 +221,8 @@ export function SkillDetailScreen({
                     />
                   </View>
                   <Text style={styles.riffBody}>
-                    Play “Ek Haseena Thi” into the mic. Learn mode waits for every note;
-                    Perform mode scores pitch and timing.
+                    Play “Ek Haseena Thi” into the mic. Learn and Perform run on a timed
+                    grid; late, wrong, and missed notes are tracked for a score out of 100.
                   </Text>
                   <Text style={styles.riffMeta}>
                     {guitarTakes.length

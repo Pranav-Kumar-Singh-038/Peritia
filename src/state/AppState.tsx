@@ -13,6 +13,8 @@ import { BADGE_BY_ID, evaluateBadges } from '../data/badges';
 import { CURATED_QUEST_BY_ID, questDifficultyXp, STARTER_SIDE_QUESTS } from '../data/quests';
 import { EK_HASEENA_THI } from '../data/riffCharts';
 import { computeFinance, financeLevelWithGate, financeMetricsFromCheckin } from '../logic/finance';
+import { mergeReceipts as mergeReceiptList } from '../logic/nutritionReceipts';
+import { clampRiffTempo } from '../logic/riff';
 import {
   applyPracticeXp,
   getRankGate,
@@ -28,6 +30,7 @@ import type {
   DailyCheckin,
   FinanceCheckin,
   FinanceValues,
+  NutritionDailyReceipt,
   QuestCompletion,
   QuestDef,
   QuestDifficulty,
@@ -119,6 +122,7 @@ interface AppContextValue {
   saveDailyCheckin: (
     input: Omit<DailyCheckin, 'id' | 'date' | 'createdAt'>,
   ) => void;
+  mergeReceipts: (receipts: NutritionDailyReceipt[]) => void;
   saveRiffTake: (input: {
     chartId: string;
     chartTitle: string;
@@ -168,7 +172,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isAppState(value: unknown): value is AppState {
+export function isAppState(value: unknown): value is AppState {
   if (!isRecord(value)) return false;
   return (
     value.version === 1 &&
@@ -212,10 +216,19 @@ function normalizeSettings(
   if (typeof merged.riffActiveChartId !== 'string' || !merged.riffActiveChartId) {
     merged.riffActiveChartId = base.riffActiveChartId;
   }
+  const tempos: Record<string, number> = {};
+  if (isRecord(parsed?.riffTempos)) {
+    for (const [chartId, value] of Object.entries(parsed.riffTempos)) {
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        tempos[chartId] = clampRiffTempo(value);
+      }
+    }
+  }
+  merged.riffTempos = tempos;
   return merged;
 }
 
-function normalizeImported(parsed: AppState): AppState {
+export function normalizeImported(parsed: AppState): AppState {
   const base = createFreshState(parsed.profile?.name ?? 'Wanderer', parsed.settings?.currency ?? 'USD');
   const completedQuestIds = new Set(
     (parsed.completions ?? []).map((completion) => completion.questId),
@@ -242,6 +255,7 @@ function normalizeImported(parsed: AppState): AppState {
     assessments: parsed.assessments ?? [],
     financeCheckins: parsed.financeCheckins ?? [],
     dailyCheckins: parsed.dailyCheckins ?? [],
+    nutritionReceipts: mergeReceiptList([], parsed.nutritionReceipts ?? []),
     earnedBadges: parsed.earnedBadges ?? [],
     events: parsed.events ?? [],
     metDemoKeys: parsed.metDemoKeys ?? [],
@@ -851,6 +865,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [state, finalize, haptic],
   );
 
+  const mergeReceipts = useCallback(
+    (receipts: NutritionDailyReceipt[]) => {
+      if (!state || receipts.length === 0) return;
+      const draft = cloneState(state);
+      draft.nutritionReceipts = mergeReceiptList(draft.nutritionReceipts ?? [], receipts);
+      addEvent(draft, {
+        type: 'checkin',
+        title: 'Nutrition receipts merged',
+        detail: `${receipts.length} ${receipts.length === 1 ? 'receipt' : 'receipts'} processed`,
+        createdAt: new Date().toISOString(),
+      });
+      finalize(draft, 'Nutrition receipts merged.', 'success');
+      haptic('light');
+    },
+    [state, finalize, haptic],
+  );
+
   const saveRiffTake = useCallback(
     (input: {
       chartId: string;
@@ -916,9 +947,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       addEvent(draft, {
         type: 'quest',
         title: `Riff Trainer · ${input.chartTitle}`,
-        detail: `${input.mode === 'perform' ? 'Perform' : 'Learn'} · ${Math.round(
-          input.pitchAccuracy,
-        )}% pitch${xp > 0 ? ` · +${xp} XP` : ' · daily XP already claimed'}`,
+        detail: `${input.mode === 'perform' ? 'Perform' : 'Learn'} · ${input.tempo} BPM · ${Math.round(
+          input.score,
+        )} score · ${Math.round(input.pitchAccuracy)}% pitch${
+          xp > 0 ? ` · +${xp} XP` : ' · daily XP already claimed'
+        }`,
         xp: xp || undefined,
         skillId: 'guitar',
         createdAt: now,
@@ -1019,6 +1052,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       createCustomQuest,
       saveFinanceCheckin,
       saveDailyCheckin,
+      mergeReceipts,
       saveRiffTake,
       saveRiffChart,
       deleteRiffChart,
@@ -1043,6 +1077,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       createCustomQuest,
       saveFinanceCheckin,
       saveDailyCheckin,
+      mergeReceipts,
       saveRiffTake,
       saveRiffChart,
       deleteRiffChart,

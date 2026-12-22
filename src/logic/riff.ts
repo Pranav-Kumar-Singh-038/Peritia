@@ -1,7 +1,27 @@
 import { OPEN_STRING_MIDI, STRING_LABELS } from '../data/riffCharts';
-import type { RiffChart, RiffMode, RiffNote, RiffNoteResult, RiffTake } from '../types';
+import type { RiffChart, RiffNote, RiffNoteGrade, RiffNoteResult, RiffTake } from '../types';
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+export const RIFF_MIN_TEMPO = 30;
+export const RIFF_MAX_TEMPO = 200;
+export const RIFF_TEMPO_STEP = 5;
+export const RIFF_PERFECT_MS = 70;
+export const RIFF_GOOD_MS = 160;
+
+export function clampRiffTempo(tempo: number): number {
+  if (!Number.isFinite(tempo)) return RIFF_MIN_TEMPO;
+  return Math.max(RIFF_MIN_TEMPO, Math.min(RIFF_MAX_TEMPO, Math.round(tempo)));
+}
+
+export function riffTempoForChart(
+  tempos: Record<string, number> | undefined,
+  chartId: string,
+  chartTempo: number,
+): number {
+  const stored = tempos?.[chartId];
+  return clampRiffTempo(typeof stored === 'number' ? stored : chartTempo);
+}
 
 export function midiToFrequency(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -137,9 +157,17 @@ export function isPitchAccepted(note: RiffNote, detectedMidi: number): boolean {
 export function timingGrade(timingMs: number | undefined): RiffNoteResult['grade'] {
   if (timingMs === undefined) return 'miss';
   const abs = Math.abs(timingMs);
-  if (abs <= 70) return 'perfect';
-  if (abs <= 160) return 'good';
-  return 'miss';
+  if (abs <= RIFF_PERFECT_MS) return 'perfect';
+  if (abs <= RIFF_GOOD_MS) return 'good';
+  return 'late';
+}
+
+export function riffNoteGrade(
+  timingMs: number | undefined,
+  pitchCorrect: boolean,
+): RiffNoteGrade {
+  if (!pitchCorrect) return 'wrong';
+  return timingGrade(timingMs);
 }
 
 export interface RiffSummary {
@@ -154,7 +182,6 @@ export interface RiffSummary {
 export function summarizeRiffResults(
   chart: RiffChart,
   results: Record<number, RiffNoteResult>,
-  mode: RiffMode,
 ): RiffSummary {
   const ordered = chart.notes.map((_, index) => results[index]);
   const total = chart.notes.length;
@@ -178,14 +205,11 @@ export function summarizeRiffResults(
   // Timing is averaged across every chart note, so skipped notes dilute the
   // timing component instead of being excluded from it.
   const timingAccuracy =
-    mode === 'learn' || total === 0
+    total === 0
       ? 0
       : (timingScores.reduce((sum, value) => sum + value, 0) / total) * 100;
 
-  const score =
-    mode === 'learn'
-      ? Math.round(pitchAccuracy)
-      : Math.round(pitchAccuracy * 0.65 + timingAccuracy * 0.35);
+  const score = Math.round(pitchAccuracy * 0.65 + timingAccuracy * 0.35);
 
   return {
     pitchAccuracy,

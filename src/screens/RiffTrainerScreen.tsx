@@ -48,7 +48,11 @@ import {
   STRING_LABELS,
 } from '../data/riffCharts';
 import {
+  RIFF_MAX_TEMPO,
+  RIFF_MIN_TEMPO,
+  RIFF_TEMPO_STEP,
   buildRiffChartFromNotes,
+  clampRiffTempo,
   formatTimingMs,
   fretForMidiOnString,
   isPitchAccepted,
@@ -56,6 +60,8 @@ import {
   midiToNoteName,
   minRmsToDb,
   placeMidiOnGuitar,
+  riffNoteGrade,
+  riffTempoForChart,
   sensitivityToMinRms,
   slideLabel,
   stringLabel,
@@ -76,13 +82,11 @@ import type {
 import { formatDate } from '../utils/date';
 import { clamp } from '../utils/format';
 
-const PERFECT_MS = 70;
-const GOOD_MS = 160;
 const HIT_WINDOW_MS = 260;
 const WRONG_WINDOW_MS = 140;
+const LATE_WINDOW_MS = 500;
 const FALL_BEATS = 4;
 const COUNT_IN_BEATS = 4;
-const LEARN_LOOKAHEAD = 9;
 const DEBOUNCE_MS = 110;
 const RECORD_DEBOUNCE_MS = 240;
 const TUNE_SWITCH_MS = 160;
@@ -110,6 +114,7 @@ const LANE_COLORS: Record<number, string> = {
 const GRADE_COLOR: Record<RiffNoteGrade, string> = {
   perfect: colors.gold2,
   good: colors.teal,
+  late: colors.gold,
   miss: colors.rose,
   wrong: colors.rose,
 };
@@ -117,7 +122,8 @@ const GRADE_COLOR: Record<RiffNoteGrade, string> = {
 const GRADE_LABEL: Record<RiffNoteGrade, string> = {
   perfect: 'PERFECT',
   good: 'GOOD',
-  miss: 'LATE',
+  late: 'LATE',
+  miss: 'MISSED',
   wrong: 'WRONG',
 };
 
@@ -128,6 +134,7 @@ type MicStatus = 'idle' | 'starting' | 'on' | 'denied' | 'error' | 'unavailable'
 interface RiffEngine {
   phase: Phase;
   mode: RiffMode;
+  tempo: number;
   startTime: number;
   startedAt: number;
   cursor: number;
@@ -161,6 +168,7 @@ function createEngine(): RiffEngine {
   return {
     phase: 'lobby',
     mode: 'learn',
+    tempo: EK_HASEENA_THI.tempo,
     startTime: 0,
     startedAt: 0,
     cursor: 0,
@@ -181,11 +189,9 @@ function missResult(index: number, note: RiffNote): RiffNoteResult {
   };
 }
 
-function gradeForTiming(absMs: number, pitchCorrect: boolean): RiffNoteGrade {
-  if (!pitchCorrect) return 'wrong';
-  if (absMs <= PERFECT_MS) return 'perfect';
-  if (absMs <= GOOD_MS) return 'good';
-  return 'miss';
+function lateWindowForTempo(tempo: number): number {
+  const beatMs = 60000 / Math.max(1, tempo);
+  return Math.max(160, Math.min(LATE_WINDOW_MS, beatMs - HIT_WINDOW_MS));
 }
 
 function firstUngraded(results: Record<number, RiffNoteResult>, total: number): number {
@@ -239,8 +245,12 @@ export function RiffTrainerScreen({
     () => [...new Set(chart.notes.map((note) => note.string))].sort((a, b) => a - b),
     [chart.notes],
   );
-  const beatMs = 60000 / chart.tempo;
   const calibration = state?.settings.riffCalibrationMs ?? 80;
+  const practiceTempo = riffTempoForChart(
+    state?.settings.riffTempos,
+    chart.id,
+    chart.tempo,
+  );
   const endBeat = useMemo(() => {
     const lastEnd = chart.notes.reduce(
       (max, note) => Math.max(max, note.startBeat + note.durationBeats),
@@ -372,8 +382,9 @@ export function RiffTrainerScreen({
   }, []);
 
   const scheduleCountIn = useCallback(
-    (startTime: number) => {
+    (startTime: number, tempo: number) => {
       clearCountIn();
+      const beatMs = 60000 / tempo;
       for (let beat = 0; beat < COUNT_IN_BEATS; beat += 1) {
         const delay = Math.max(0, startTime - (COUNT_IN_BEATS - beat) * beatMs - Date.now());
         const timer = setTimeout(() => {
@@ -382,7 +393,7 @@ export function RiffTrainerScreen({
         countInTimersRef.current.push(timer);
       }
     },
-    [beatMs, clearCountIn],
+    [clearCountIn],
   );
 
   const finishRun = useCallback(() => {
@@ -404,12 +415,12 @@ export function RiffTrainerScreen({
       if (!engine.results[index]) engine.results[index] = missResult(index, chart.notes[index]);
     }
     const noteResults = chart.notes.map((_, index) => engine.results[index]);
-    const nextSummary = summarizeRiffResults(chart, engine.results, engine.mode);
+    const nextSummary = summarizeRiffResults(chart, engine.results);
     const result = saveRiffTake({
       chartId: chart.id,
       chartTitle: chart.title,
       mode: engine.mode,
-      tempo: chart.tempo,
+      tempo: engine.tempo,
       pitchAccuracy: nextSummary.pitchAccuracy,
       timingAccuracy: nextSummary.timingAccuracy,
       score: nextSummary.score,
@@ -464,37 +475,8 @@ export function RiffTrainerScreen({
       if (engine.phase !== 'playing') return;
       if (now - engine.lastHandledAt < DEBOUNCE_MS) return;
 
-      if (engine.mode === 'learn') {
-        const index = engine.learnIndex;
-        if (index >= chart.notes.length) return;
-        const note = chart.notes[index];
-        engine.lastHandledAt = now;
-        if (isPitchAccepted(note, detectedMidi)) {
-          engine.results[index] = {
-            index,
-            expectedMidi: note.midi,
-            detectedMidi,
-            pitchCorrect: true,
-            timingScore: 1,
-            grade: 'perfect',
-          };
-          engine.learnIndex = index + 1;
-          setLearnIndex(engine.learnIndex);
-          setWrongMidi(null);
-          showJudgement('perfect');
-          flashHit(index);
-          forceRender();
-          if (engine.learnIndex >= chart.notes.length) {
-            clearFinishTimer();
-            finishTimerRef.current = setTimeout(() => finishRunRef.current(), 650);
-          }
-        } else {
-          setWrongMidi(detectedMidi);
-          showJudgement('wrong');
-        }
-        return;
-      }
-
+      const beatMs = 60000 / Math.max(1, engine.tempo);
+      const lateWindow = engine.mode === 'learn' ? lateWindowForTempo(engine.tempo) : HIT_WINDOW_MS;
       const eventTime = event.startMs - calibration;
       let bestIndex = -1;
       let bestDelta = 0;
@@ -504,7 +486,8 @@ export function RiffTrainerScreen({
         const delta = eventTime - expected;
         if (delta < -HIT_WINDOW_MS) break;
         if (
-          Math.abs(delta) <= HIT_WINDOW_MS &&
+          delta <= lateWindow &&
+          Math.abs(delta) <= Math.max(HIT_WINDOW_MS, lateWindow) &&
           (bestIndex < 0 || Math.abs(delta) < Math.abs(bestDelta))
         ) {
           bestIndex = index;
@@ -521,7 +504,7 @@ export function RiffTrainerScreen({
       const timingScore = accepted
         ? clamp(1 - Math.abs(bestDelta) / 220, 0, 1)
         : 0;
-      const grade = gradeForTiming(Math.abs(bestDelta), accepted);
+      const grade = riffNoteGrade(bestDelta, accepted);
       engine.results[bestIndex] = {
         index: bestIndex,
         expectedMidi: note.midi,
@@ -532,13 +515,20 @@ export function RiffTrainerScreen({
         grade,
       };
       engine.cursor = firstUngraded(engine.results, chart.notes.length);
+      engine.learnIndex = engine.cursor;
       engine.lastResultAt = now;
+      setLearnIndex(engine.cursor);
       setResultCount(Object.keys(engine.results).length);
+      if (accepted) {
+        setWrongMidi(null);
+        flashHit(bestIndex);
+      } else {
+        setWrongMidi(detectedMidi);
+      }
       showJudgement(grade, bestDelta);
-      if (accepted) flashHit(bestIndex);
       forceRender();
     },
-    [beatMs, calibration, chart.notes, clearFinishTimer, flashHit, showJudgement],
+    [calibration, chart.notes, flashHit, showJudgement],
   );
 
   useEffect(() => {
@@ -637,12 +627,15 @@ export function RiffTrainerScreen({
         engine.phase = 'playing';
         setPhase('playing');
       }
-      if (engine.phase === 'playing' && engine.mode === 'perform') {
+      if (engine.phase === 'playing') {
         let changed = false;
+        const beatMs = 60000 / Math.max(1, engine.tempo);
+        const graceMs =
+          engine.mode === 'learn' ? lateWindowForTempo(engine.tempo) : HIT_WINDOW_MS + 60;
         for (let index = engine.cursor; index < chart.notes.length; index += 1) {
           if (engine.results[index]) continue;
           const expected = engine.startTime + chart.notes[index].startBeat * beatMs;
-          if (now - calibration > expected + HIT_WINDOW_MS + 60) {
+          if (now - calibration > expected + graceMs) {
             engine.results[index] = missResult(index, chart.notes[index]);
             engine.lastResultAt = now;
             changed = true;
@@ -652,7 +645,10 @@ export function RiffTrainerScreen({
         }
         if (changed) {
           engine.cursor = firstUngraded(engine.results, chart.notes.length);
+          engine.learnIndex = engine.cursor;
+          setLearnIndex(engine.cursor);
           setResultCount(Object.keys(engine.results).length);
+          setWrongMidi(null);
         }
         const allGraded = engine.cursor >= chart.notes.length;
         const endAt = engine.startTime + endBeat * beatMs;
@@ -664,7 +660,7 @@ export function RiffTrainerScreen({
       forceRender();
     }, 50);
     return () => clearInterval(interval);
-  }, [beatMs, calibration, chart.notes, endBeat, phase]);
+  }, [calibration, chart.notes, endBeat, phase]);
 
   const ensureMic = useCallback(async (): Promise<boolean> => {
     if (RiffAudio.isRecording()) {
@@ -716,10 +712,12 @@ export function RiffTrainerScreen({
       clearHitFlash();
       suppressUntilRef.current = 0;
       const now = Date.now();
+      const tempo = clampRiffTempo(practiceTempo);
       const engine = engineRef.current;
-      engine.phase = mode === 'perform' ? 'countin' : 'playing';
+      engine.phase = 'countin';
       engine.mode = mode;
-      engine.startTime = now + (mode === 'perform' ? COUNT_IN_BEATS * beatMs : 0);
+      engine.tempo = tempo;
+      engine.startTime = now + COUNT_IN_BEATS * (60000 / tempo);
       engine.startedAt = now;
       engine.cursor = 0;
       engine.learnIndex = 0;
@@ -735,16 +733,16 @@ export function RiffTrainerScreen({
       setResultCount(0);
       resetTuneDisplay();
       setPhase(engine.phase);
-      if (mode === 'perform') scheduleCountIn(engine.startTime);
+      scheduleCountIn(engine.startTime, tempo);
       forceRender();
     },
     [
-      beatMs,
       clearCountIn,
       clearFinishTimer,
       clearHitFlash,
       clearJudgement,
       ensureMic,
+      practiceTempo,
       resetTuneDisplay,
       scheduleCountIn,
     ],
@@ -967,18 +965,17 @@ export function RiffTrainerScreen({
   const skipLearnNote = useCallback(() => {
     const engine = engineRef.current;
     if (engine.phase !== 'playing' || engine.mode !== 'learn') return;
-    const index = engine.learnIndex;
+    const index = firstUngraded(engine.results, chart.notes.length);
     if (index >= chart.notes.length) return;
     engine.results[index] = missResult(index, chart.notes[index]);
-    engine.learnIndex = index + 1;
-    setLearnIndex(engine.learnIndex);
+    engine.cursor = firstUngraded(engine.results, chart.notes.length);
+    engine.learnIndex = engine.cursor;
+    engine.lastResultAt = Date.now();
+    setLearnIndex(engine.cursor);
+    setResultCount(Object.keys(engine.results).length);
     setWrongMidi(null);
     forceRender();
-    if (engine.learnIndex >= chart.notes.length) {
-      clearFinishTimer();
-      finishTimerRef.current = setTimeout(() => finishRunRef.current(), 350);
-    }
-  }, [chart.notes, clearFinishTimer]);
+  }, [chart.notes]);
 
   const playReference = useCallback((midi: number) => {
     suppressUntilRef.current = Date.now() + 900;
@@ -1008,6 +1005,19 @@ export function RiffTrainerScreen({
     [calibration, updateSettings],
   );
 
+  const setPracticeTempo = useCallback(
+    (tempo: number) => {
+      const next = clampRiffTempo(tempo);
+      const current = state?.settings.riffTempos ?? {};
+      if (current[chart.id] === next) return;
+      updateSettings(
+        { riffTempos: { ...current, [chart.id]: next } },
+        { silent: true },
+      );
+    },
+    [chart.id, state?.settings.riffTempos, updateSettings],
+  );
+
   useEffect(
     () => () => {
       clearJudgement();
@@ -1033,6 +1043,7 @@ export function RiffTrainerScreen({
         summary={summary}
         saved={saved}
         mode={lastMode}
+        tempo={saved?.take.tempo ?? engineRef.current.tempo}
         onBack={onBack}
         onReplay={() => startRun(lastMode)}
         onReview={() => quitToLobby()}
@@ -1090,7 +1101,7 @@ export function RiffTrainerScreen({
         mode={engineRef.current.mode}
         phase={phase}
         engine={engineRef.current}
-        beatMs={beatMs}
+        tempo={engineRef.current.tempo}
         calibration={calibration}
         track={track}
         onTrackLayout={onTrackLayout}
@@ -1157,12 +1168,13 @@ export function RiffTrainerScreen({
         <View style={styles.heroChips}>
           <Pill label={`${chart.totalBeats / 4} BARS`} color={colors.muted} />
           <Pill label={`${chart.notes.length} NOTES`} color={colors.muted} />
-          <Pill label={`${chart.tempo} BPM`} color={colors.muted} />
+          <Pill label={`${practiceTempo} BPM`} color={colors.muted} />
           <Pill label={`${lanes.length} STRINGS`} color={colors.muted} />
         </View>
         <Text style={styles.heroBody}>
-          Play the lead line into your phone. Learn mode waits for every note; Perform mode
-          scores pitch and timing against a steady grid. Nothing leaves the device.
+          Learn and Perform both run on a beat grid at your practice tempo. Late, wrong, or
+          missed notes are tracked instead of stopping the run, and every take ends with a
+          score out of 100. Nothing leaves the device.
         </Text>
         {bestTake > 0 ? (
           <View style={styles.bestRow}>
@@ -1355,6 +1367,13 @@ export function RiffTrainerScreen({
         </Text>
       </Card>
 
+      <SectionHeader title="Practice tempo" note={`${practiceTempo} BPM`} />
+      <PracticeTempoCard
+        tempo={practiceTempo}
+        chartTempo={chart.tempo}
+        onChange={setPracticeTempo}
+      />
+
       <SectionHeader title="Choose a mode" note={`${chart.notes.length} notes`} />
       <Card style={styles.modeCard} accent={colors.teal}>
         <View style={styles.modeHead}>
@@ -1372,8 +1391,9 @@ export function RiffTrainerScreen({
               <Pill label="GUIDED" color={colors.teal} background={colors.tealSoft} border={colors.tealBorder} />
             </View>
             <Text style={styles.modeBody}>
-              The chart waits for you. Play the glowing note to advance. Build the line one
-              phrase at a time, with a reference tone when you need it.
+              Four-beat count-in, then guided practice at {practiceTempo} BPM. The line keeps
+              moving when a note is late, wrong, or missed, and every note is tracked toward a
+              score out of 100. Hear the current note or skip it while you learn.
             </Text>
           </View>
         </View>
@@ -1401,8 +1421,9 @@ export function RiffTrainerScreen({
               <Pill label="TIMED" color={colors.gold} background={colors.goldSoft} border={colors.goldBorder} />
             </View>
             <Text style={styles.modeBody}>
-              A four-beat count-in, then the full line scrolls at {chart.tempo} BPM. Pitch is
-              65% of the score, timing 35%. Ten clean takes beat one lucky one.
+              A four-beat count-in, then the full line scrolls at {practiceTempo} BPM. Pitch is
+              65% of the score, timing 35%; late, wrong, and missed notes are all tracked. Ten
+              clean takes beat one lucky one.
             </Text>
           </View>
         </View>
@@ -1463,8 +1484,10 @@ export function RiffTrainerScreen({
                 </Text>
                 <Text style={styles.takeMeta}>
                   {Math.round(take.pitchAccuracy)}% pitch
-                  {take.mode === 'perform' ? ` · ${Math.round(take.timingAccuracy)}% timing` : ''} ·{' '}
-                  {formatDate(take.createdAt, 'short')}
+                  {take.mode === 'perform' || take.timingAccuracy > 0
+                    ? ` · ${Math.round(take.timingAccuracy)}% timing`
+                    : ''}{' '}
+                  · {formatDate(take.createdAt, 'short')}
                 </Text>
               </View>
               <Pill
@@ -1493,6 +1516,88 @@ export function RiffTrainerScreen({
         </Text>
       </View>
     </Screen>
+  );
+}
+
+function PracticeTempoCard({
+  tempo,
+  chartTempo,
+  onChange,
+}: {
+  tempo: number;
+  chartTempo: number;
+  onChange: (tempo: number) => void;
+}) {
+  const [draft, setDraft] = useState(tempo);
+  useEffect(() => setDraft(tempo), [tempo]);
+
+  const commit = (value: number) => {
+    const next = clampRiffTempo(value);
+    setDraft(next);
+    onChange(next);
+  };
+
+  return (
+    <Card style={styles.card} accent={colors.gold}>
+      <View style={styles.calibrationRow}>
+        <Pressable
+          onPress={() => commit(tempo - RIFF_TEMPO_STEP)}
+          style={({ pressed }) => [styles.stepButton, pressed && styles.pressed]}
+          accessibilityLabel="Reduce practice tempo"
+        >
+          <AppIcon name="minus" size={15} color={colors.text} />
+        </Pressable>
+        <View style={styles.calibrationValue}>
+          <Text style={styles.calibrationNumber}>{Math.round(draft)}</Text>
+          <Text style={styles.calibrationUnit}>BPM practice · chart {chartTempo}</Text>
+        </View>
+        <Pressable
+          onPress={() => commit(tempo + RIFF_TEMPO_STEP)}
+          style={({ pressed }) => [styles.stepButton, pressed && styles.pressed]}
+          accessibilityLabel="Increase practice tempo"
+        >
+          <AppIcon name="plus" size={15} color={colors.text} />
+        </Pressable>
+      </View>
+      <Slider
+        style={styles.slider}
+        minimumValue={RIFF_MIN_TEMPO}
+        maximumValue={RIFF_MAX_TEMPO}
+        step={RIFF_TEMPO_STEP}
+        value={draft}
+        onValueChange={setDraft}
+        onSlidingComplete={commit}
+        minimumTrackTintColor={colors.gold}
+        maximumTrackTintColor="rgba(255,255,255,0.1)"
+        thumbTintColor={colors.gold}
+      />
+      <View style={styles.presetRow}>
+        {[30, 60, 90, 120].map((preset) => {
+          const active = Math.round(draft) === preset;
+          return (
+            <Pressable
+              key={preset}
+              onPress={() => commit(preset)}
+              style={({ pressed }) => [
+                styles.presetChip,
+                active && styles.presetChipActive,
+                pressed && styles.pressed,
+              ]}
+              accessibilityLabel={`Set practice tempo to ${preset} BPM`}
+            >
+              <Text style={[styles.presetChipText, active && styles.presetChipTextActive]}>
+                {preset}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <Text style={styles.calibrationHint}>
+        Both Learn and Perform use this grid speed and score pitch at 65% and timing at 35%, out
+        of 100. Start slow, like 30 BPM, and step up toward 120 or higher. Saved per riff; works
+        from {RIFF_MIN_TEMPO} to {RIFF_MAX_TEMPO} BPM.
+      </Text>
+    </Card>
   );
 }
 
@@ -2434,7 +2539,7 @@ function GameView({
   mode,
   phase,
   engine,
-  beatMs,
+  tempo,
   calibration,
   track,
   onTrackLayout,
@@ -2456,7 +2561,7 @@ function GameView({
   mode: RiffMode;
   phase: Phase;
   engine: RiffEngine;
-  beatMs: number;
+  tempo: number;
   calibration: number;
   track: { width: number; height: number };
   onTrackLayout: (event: LayoutChangeEvent) => void;
@@ -2476,6 +2581,7 @@ function GameView({
   const insets = useSafeAreaInsets();
   const now = Date.now();
   const total = chart.notes.length;
+  const beatMs = 60000 / Math.max(1, tempo);
   const trackHeight = track.height || 420;
   const laneWidth = track.width > 0 ? track.width / lanes.length : 0;
   const hitLine = trackHeight * 0.76;
@@ -2534,21 +2640,21 @@ function GameView({
           <View style={styles.gameTitles}>
             <Text style={styles.gameTitle}>{chart.title}</Text>
             <Text style={styles.gameSub}>
-              {mode === 'perform' ? 'PERFORM' : 'LEARN'} · {chart.tempo} BPM
+              {mode === 'perform' ? 'PERFORM' : 'LEARN'} · {tempo} BPM
             </Text>
           </View>
           <View style={styles.gameScore}>
             <Text style={styles.gameScoreValue}>
-              {mode === 'learn' ? learnIndex : resultCount}
+              {resultCount}
               <Text style={styles.gameScoreTotal}>/{total}</Text>
             </Text>
-            <Text style={styles.gameScoreLabel}>{mode === 'learn' ? 'NOTES' : `${hits} HITS`}</Text>
+            <Text style={styles.gameScoreLabel}>{`${hits} HITS`}</Text>
           </View>
         </View>
 
         <View style={styles.gameProgress}>
           <ProgressBar
-            progress={total > 0 ? (mode === 'learn' ? learnIndex : resultCount) / total : 0}
+            progress={total > 0 ? resultCount / total : 0}
             color={mode === 'perform' ? colors.gold : colors.teal}
             height={3}
           />
@@ -2643,18 +2749,12 @@ function GameView({
           {laneWidth > 0 &&
             chart.notes.map((note, index) => {
               if (hitFlash?.index === index) return null;
-              if (mode === 'perform') {
-                if (engine.results[index]) return null;
-                if (note.startBeat < currentBeat - 0.7) return null;
-                if (note.startBeat > currentBeat + FALL_BEATS + 0.4) return null;
-              } else {
-                if (index < learnIndex) return null;
-                if (index > learnIndex + LEARN_LOOKAHEAD) return null;
-              }
+              if (engine.results[index]) return null;
+              if (note.startBeat < currentBeat - 0.7) return null;
+              if (note.startBeat > currentBeat + FALL_BEATS + 0.4) return null;
               const lane = lanes.indexOf(note.string);
               if (lane < 0) return null;
-              const baseBeat = mode === 'perform' ? currentBeat : currentNote?.startBeat ?? 0;
-              const y = hitLine - tileHeight - (note.startBeat - baseBeat) * beatPx;
+              const y = hitLine - tileHeight - (note.startBeat - currentBeat) * beatPx;
               if (y < -tileHeight || y > trackHeight + 20) return null;
               const color = LANE_COLORS[note.string] ?? colors.gold;
               const isCurrent = mode === 'learn' && index === learnIndex;
@@ -2785,11 +2885,11 @@ function GameView({
           <Text style={styles.gameFooterText}>
             {mode === 'perform'
               ? `Input calibration ${calibration} ms · pitch 65% / timing 35%`
-              : 'Play the highlighted note · re-pick repeated notes'}
+              : `Late, wrong, and missed notes are tracked · ${tempo} BPM`}
           </Text>
           <View style={styles.gameFooterDot} />
           <Text style={styles.gameFooterText}>
-            {mode === 'learn' ? `${learnIndex}/${total} learned` : `${hits} clean`}
+            {mode === 'learn' ? `${hits}/${total} matched` : `${hits} clean`}
           </Text>
         </View>
       </View>
@@ -2802,6 +2902,7 @@ function ResultsView({
   summary,
   saved,
   mode,
+  tempo,
   noteResults,
   onBack,
   onReplay,
@@ -2811,6 +2912,7 @@ function ResultsView({
   summary: RiffSummary;
   saved: SavedTake | null;
   mode: RiffMode;
+  tempo: number;
   noteResults: Array<RiffNoteResult | undefined>;
   onBack: () => void;
   onReplay: () => void;
@@ -2825,15 +2927,15 @@ function ResultsView({
     .slice(0, 8);
   const perfect = noteResults.filter((result) => result?.grade === 'perfect').length;
   const good = noteResults.filter((result) => result?.grade === 'good').length;
-  const missed = noteResults.filter(
-    (result) => result && result.grade !== 'perfect' && result.grade !== 'good',
-  ).length;
+  const late = noteResults.filter((result) => result?.grade === 'late').length;
+  const wrong = noteResults.filter((result) => result?.grade === 'wrong').length;
+  const missed = noteResults.filter((result) => result?.grade === 'miss').length;
 
   return (
     <Screen bottomPadding={36}>
       <TopBar
         title="Run complete"
-        subtitle={chart.title}
+        subtitle={`${chart.title} · ${tempo} BPM`}
         onBack={onBack}
         right={
           <Pill
@@ -2857,6 +2959,8 @@ function ResultsView({
         <View style={styles.resultChips}>
           <Pill label={`${perfect} PERFECT`} color={colors.gold2} background={colors.goldSoft} border={colors.goldBorder} />
           <Pill label={`${good} GOOD`} color={colors.teal} background={colors.tealSoft} border={colors.tealBorder} />
+          <Pill label={`${late} LATE`} color={colors.gold} background={colors.goldSoft} border={colors.goldBorder} />
+          <Pill label={`${wrong} WRONG`} color={colors.rose} background={colors.roseSoft} border={colors.roseBorder} />
           <Pill label={`${missed} MISSED`} color={colors.rose} background={colors.roseSoft} border={colors.roseBorder} />
         </View>
       </Card>
@@ -2865,7 +2969,7 @@ function ResultsView({
         <ResultStat label="PITCH" value={`${Math.round(summary.pitchAccuracy)}%`} color={colors.teal} />
         <ResultStat
           label="TIMING"
-          value={mode === 'learn' ? '—' : `${Math.round(summary.timingAccuracy)}%`}
+          value={`${Math.round(summary.timingAccuracy)}%`}
           color={colors.gold}
         />
         <ResultStat label="STREAK" value={`${summary.streak}`} color={colors.violet} />
@@ -2897,7 +3001,9 @@ function ResultsView({
           </View>
         </View>
         <View style={styles.xpMetaRow}>
-          <Text style={styles.xpMeta}>Calibration {saved?.take.calibrationMs ?? 80} ms</Text>
+          <Text style={styles.xpMeta}>
+            Calibration {saved?.take.calibrationMs ?? 80} ms · {tempo} BPM
+          </Text>
           <Text style={styles.xpMeta}>
             {Math.round((saved?.take.durationMs ?? 0) / 1000)}s take
           </Text>

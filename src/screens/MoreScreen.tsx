@@ -15,6 +15,7 @@ import {
 } from '../components/ui';
 import { BADGES } from '../data/badges';
 import { deriveCharacter } from '../logic/attributes';
+import { recentNutrition } from '../logic/nutritionReceipts';
 import { rankLabelForLevel } from '../logic/progression';
 import { useApp } from '../state/AppState';
 import { colors, fonts } from '../theme';
@@ -24,11 +25,13 @@ export function MoreScreen({
   onOpenBadges,
   onOpenFinance,
   onOpenCheckin,
+  onOpenRecentNutrition,
   onOpenSettings,
 }: {
   onOpenBadges: () => void;
   onOpenFinance: () => void;
   onOpenCheckin: () => void;
+  onOpenRecentNutrition: () => void;
   onOpenSettings: () => void;
 }) {
   const { state } = useApp();
@@ -43,6 +46,7 @@ export function MoreScreen({
   ).slice(0, 3);
   const today = new Date().toISOString().slice(0, 10);
   const checkedIn = state.dailyCheckins.some((checkin) => checkin.date === today);
+  const recentNutritionCount = recentNutrition(state.nutritionReceipts ?? []).length;
 
   return (
     <Screen>
@@ -140,6 +144,17 @@ export function MoreScreen({
           title="Daily check-in"
           subtitle={checkedIn ? 'Logged today · edit' : 'Sleep, mood, nutrition, energy'}
           onPress={onOpenCheckin}
+        />
+        <QuickCard
+          icon="apple"
+          color={colors.teal}
+          title="Recent nutrition"
+          subtitle={
+            recentNutritionCount
+              ? `${recentNutritionCount} recent days · details`
+              : 'nutrition.daily receipts'
+          }
+          onPress={onOpenRecentNutrition}
         />
         <QuickCard
           icon="settings"
