@@ -69,11 +69,123 @@ test('fresh/demo state, legacy saved data, and JSON backups remain compatible', 
     custom: 200,
   });
 
+  const legacyTake = {
+    id: 'riff-legacy',
+    chartId: 'ek-haseena-thi-lead',
+    chartTitle: 'Ek Haseena Thi',
+    mode: 'perform',
+    tempo: 90,
+    pitchAccuracy: 82,
+    timingAccuracy: 64,
+    score: 76,
+    streak: 12,
+    notesHit: 74,
+    notesTotal: 90,
+    durationMs: 240000,
+    calibrationMs: 80,
+    xpAwarded: 15,
+    noteResults: [
+      {
+        index: 0,
+        expectedMidi: 67,
+        detectedMidi: 67,
+        pitchCorrect: true,
+        timingMs: 20,
+        timingScore: 100,
+        grade: 'perfect',
+      },
+    ],
+    createdAt: '2026-12-20T12:00:00.000Z',
+  };
+  const followTake = {
+    ...legacyTake,
+    id: 'riff-follow',
+    mode: 'follow',
+    pitchAccuracy: 100,
+    timingAccuracy: 0,
+    score: 100,
+    averageBpm: 72,
+    speedPercent: 72,
+    wrongAttempts: [
+      {
+        expectedIndex: 1,
+        expectedMidi: 69,
+        heardMidi: 67,
+        atMs: 1400,
+        durationMs: 320,
+      },
+    ],
+    skippedCount: 2,
+    missedCount: 3,
+    hesitationCount: 1,
+    noteResults: [
+      {
+        index: 0,
+        expectedMidi: 67,
+        detectedMidi: 67,
+        pitchCorrect: true,
+        timingScore: 0,
+        grade: 'hit',
+        playedAtMs: 0,
+        intervalMs: 820,
+        intervalBeats: 1,
+        localBpm: 73.2,
+        hesitationMs: 140,
+        durationMs: 410,
+      },
+      {
+        index: 1,
+        expectedMidi: 69,
+        pitchCorrect: false,
+        timingScore: 0,
+        grade: 'skipped',
+      },
+    ],
+  };
+  const badTake = {
+    id: 'riff-bad-mode',
+    chartId: 'ek-haseena-thi-lead',
+    chartTitle: 'Ek Haseena Thi',
+    mode: 'mystery',
+    tempo: 'fast',
+    noteResults: [{ grade: 'hit' }, 'not-a-result'],
+  };
+
   const backupWithReceipts = JSON.parse(
-    JSON.stringify({ ...fresh, nutritionReceipts: [savedReceipt()] }),
+    JSON.stringify({
+      ...fresh,
+      nutritionReceipts: [savedReceipt()],
+      riffTakes: [followTake, legacyTake, badTake, { id: 'incomplete' }, null],
+    }),
   ) as AppState;
   assert.equal(appState.isAppState(backupWithReceipts), true);
+  const normalizedTakes = appState.normalizeImported(backupWithReceipts).riffTakes;
+  assert.equal(normalizedTakes.length, 3);
+  assert.equal(normalizedTakes[0].mode, 'follow');
+  assert.equal(normalizedTakes[0].timingAccuracy, 0);
+  assert.equal(normalizedTakes[0].averageBpm, 72);
+  assert.equal(normalizedTakes[0].speedPercent, 72);
+  assert.equal(normalizedTakes[0].skippedCount, 2);
+  assert.equal(normalizedTakes[0].missedCount, 3);
+  assert.equal(normalizedTakes[0].hesitationCount, 1);
+  assert.equal(normalizedTakes[0].wrongAttempts?.[0].durationMs, 320);
+  assert.equal(normalizedTakes[0].noteResults[0].grade, 'hit');
+  assert.equal(normalizedTakes[0].noteResults[0].localBpm, 73.2);
+  assert.equal(normalizedTakes[0].noteResults[0].durationMs, 410);
+  assert.equal(normalizedTakes[1].mode, 'perform');
+  assert.equal(normalizedTakes[1].tempo, 90);
+  assert.equal(normalizedTakes[1].timingAccuracy, 64);
+  assert.equal(normalizedTakes[1].noteResults[0].grade, 'perfect');
+  assert.equal(normalizedTakes[1].noteResults[0].timingMs, 20);
+  assert.equal(normalizedTakes[2].mode, 'learn');
+  assert.equal(normalizedTakes[2].tempo, 100);
+  assert.equal(normalizedTakes[2].noteResults.length, 1);
+  assert.equal(normalizedTakes[2].noteResults[0].grade, 'hit');
+  assert.equal('averageBpm' in normalizedTakes[1], false);
+  assert.equal('wrongAttempts' in normalizedTakes[1], false);
+  assert.equal(appState.isAppState(backupWithReceipts), true);
   const normalizedBackup = appState.normalizeImported(backupWithReceipts);
+  assert.equal(normalizedBackup.riffTakes.length, 3);
   assert.equal(normalizedBackup.nutritionReceipts.length, 1);
   assert.equal(normalizedBackup.nutritionReceipts[0].payload.caloriesKcal, 0);
   assert.equal(normalizedBackup.nutritionReceipts[0].payload.proteinG, 12);

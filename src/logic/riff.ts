@@ -222,6 +222,13 @@ export function summarizeRiffResults(
 }
 
 export function takeSummary(take: RiffTake): string {
+  if (take.mode === 'follow') {
+    const speed =
+      typeof take.averageBpm === 'number'
+        ? ` · ${Math.round(take.averageBpm)} BPM`
+        : '';
+    return `Follow · ${Math.round(take.pitchAccuracy)}% accuracy${speed}`;
+  }
   return `${take.mode === 'learn' ? 'Learn' : 'Perform'} · ${take.tempo} BPM · ${Math.round(
     take.pitchAccuracy,
   )}% pitch`;

@@ -35,6 +35,7 @@ import type {
   QuestDef,
   QuestDifficulty,
   RiffChart,
+  RiffFollowWrongAttempt,
   RiffMode,
   RiffNoteResult,
   RiffTake,
@@ -129,7 +130,7 @@ interface AppContextValue {
     mode: RiffMode;
     tempo: number;
     pitchAccuracy: number;
-    timingAccuracy: number;
+    timingAccuracy?: number;
     score: number;
     streak: number;
     notesHit: number;
@@ -137,6 +138,12 @@ interface AppContextValue {
     durationMs: number;
     calibrationMs: number;
     noteResults: RiffNoteResult[];
+    averageBpm?: number;
+    speedPercent?: number;
+    wrongAttempts?: RiffFollowWrongAttempt[];
+    skippedCount?: number;
+    missedCount?: number;
+    hesitationCount?: number;
   }) => { take: RiffTake; xp: number; levelsGained: number } | null;
   saveRiffChart: (chart: RiffChart) => void;
   deleteRiffChart: (id: string) => void;
@@ -228,6 +235,116 @@ function normalizeSettings(
   return merged;
 }
 
+function normalizeRiffTakes(value: unknown): RiffTake[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isRecord).flatMap((raw, position) => {
+    if (
+      typeof raw.id !== 'string' ||
+      typeof raw.chartId !== 'string' ||
+      typeof raw.chartTitle !== 'string'
+    ) {
+      return [];
+    }
+    const mode: RiffMode =
+      raw.mode === 'follow' || raw.mode === 'learn' || raw.mode === 'perform'
+        ? raw.mode
+        : 'learn';
+    const toNumber = (input: unknown, fallback: number) =>
+      typeof input === 'number' && Number.isFinite(input) ? input : fallback;
+    const noteResults: RiffNoteResult[] = Array.isArray(raw.noteResults)
+      ? raw.noteResults.filter(isRecord).map((result, index) => {
+          const grade =
+            typeof result.grade === 'string'
+              ? (result.grade as RiffNoteResult['grade'])
+              : 'missed';
+          return {
+            index: toNumber(result.index, index),
+            expectedMidi: toNumber(result.expectedMidi, 0),
+            ...(typeof result.detectedMidi === 'number'
+              ? { detectedMidi: result.detectedMidi }
+              : {}),
+            pitchCorrect: Boolean(result.pitchCorrect),
+            ...(typeof result.timingMs === 'number' ? { timingMs: result.timingMs } : {}),
+            timingScore: toNumber(result.timingScore, 0),
+            grade,
+            ...(typeof result.playedAtMs === 'number'
+              ? { playedAtMs: result.playedAtMs }
+              : {}),
+            ...(typeof result.intervalMs === 'number'
+              ? { intervalMs: result.intervalMs }
+              : {}),
+            ...(typeof result.intervalBeats === 'number'
+              ? { intervalBeats: result.intervalBeats }
+              : {}),
+            ...(typeof result.localBpm === 'number' ? { localBpm: result.localBpm } : {}),
+            ...(typeof result.hesitationMs === 'number'
+              ? { hesitationMs: result.hesitationMs }
+              : {}),
+            ...(typeof result.durationMs === 'number'
+              ? { durationMs: result.durationMs }
+              : {}),
+          };
+        })
+      : [];
+    const wrongAttempts: RiffFollowWrongAttempt[] = Array.isArray(raw.wrongAttempts)
+      ? raw.wrongAttempts.filter(isRecord).flatMap((attempt) => {
+          if (
+            typeof attempt.expectedIndex !== 'number' ||
+            typeof attempt.expectedMidi !== 'number' ||
+            typeof attempt.heardMidi !== 'number' ||
+            typeof attempt.atMs !== 'number'
+          ) {
+            return [];
+          }
+          return [
+            {
+              expectedIndex: attempt.expectedIndex,
+              expectedMidi: attempt.expectedMidi,
+              heardMidi: attempt.heardMidi,
+              atMs: attempt.atMs,
+              ...(typeof attempt.durationMs === 'number'
+                ? { durationMs: attempt.durationMs }
+                : {}),
+            },
+          ];
+        })
+      : [];
+    return [
+      {
+        id: raw.id,
+        chartId: raw.chartId,
+        chartTitle: raw.chartTitle,
+        mode,
+        tempo: toNumber(raw.tempo, 100),
+        pitchAccuracy: toNumber(raw.pitchAccuracy, 0),
+        timingAccuracy: toNumber(raw.timingAccuracy, 0),
+        score: toNumber(raw.score, 0),
+        streak: toNumber(raw.streak, 0),
+        notesHit: toNumber(raw.notesHit, 0),
+        notesTotal: toNumber(raw.notesTotal, noteResults.length),
+        durationMs: toNumber(raw.durationMs, 0),
+        calibrationMs: toNumber(raw.calibrationMs, 80),
+        xpAwarded: toNumber(raw.xpAwarded, 0),
+        noteResults,
+        createdAt:
+          typeof raw.createdAt === 'string' && raw.createdAt
+            ? raw.createdAt
+            : new Date(0).toISOString(),
+        ...(typeof raw.averageBpm === 'number' ? { averageBpm: raw.averageBpm } : {}),
+        ...(typeof raw.speedPercent === 'number' ? { speedPercent: raw.speedPercent } : {}),
+        ...(wrongAttempts.length ? { wrongAttempts } : {}),
+        ...(typeof raw.skippedCount === 'number'
+          ? { skippedCount: raw.skippedCount }
+          : {}),
+        ...(typeof raw.missedCount === 'number' ? { missedCount: raw.missedCount } : {}),
+        ...(typeof raw.hesitationCount === 'number'
+          ? { hesitationCount: raw.hesitationCount }
+          : {}),
+      },
+    ];
+  });
+}
+
 export function normalizeImported(parsed: AppState): AppState {
   const base = createFreshState(parsed.profile?.name ?? 'Wanderer', parsed.settings?.currency ?? 'USD');
   const completedQuestIds = new Set(
@@ -259,7 +376,7 @@ export function normalizeImported(parsed: AppState): AppState {
     earnedBadges: parsed.earnedBadges ?? [],
     events: parsed.events ?? [],
     metDemoKeys: parsed.metDemoKeys ?? [],
-    riffTakes: parsed.riffTakes ?? [],
+    riffTakes: normalizeRiffTakes(parsed.riffTakes),
     customRiffs: parsed.customRiffs ?? [],
     streak: parsed.streak ?? base.streak,
   };
@@ -889,7 +1006,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       mode: RiffMode;
       tempo: number;
       pitchAccuracy: number;
-      timingAccuracy: number;
+      timingAccuracy?: number;
       score: number;
       streak: number;
       notesHit: number;
@@ -897,6 +1014,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       durationMs: number;
       calibrationMs: number;
       noteResults: RiffNoteResult[];
+      averageBpm?: number;
+      speedPercent?: number;
+      wrongAttempts?: RiffFollowWrongAttempt[];
+      skippedCount?: number;
+      missedCount?: number;
+      hesitationCount?: number;
     }) => {
       if (!state) return null;
       const now = new Date().toISOString();
@@ -906,7 +1029,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const claimedToday = draft.riffTakes.some(
         (take) => take.chartId === input.chartId && take.xpAwarded > 0 && take.createdAt.slice(0, 10) === today,
       );
-      const baseXp = input.mode === 'perform' ? 15 : 10;
+      const baseXp = input.mode === 'follow' ? 15 : input.mode === 'perform' ? 15 : 10;
       const xp = claimedToday ? 0 : baseXp;
 
       const take: RiffTake = {
@@ -916,7 +1039,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         mode: input.mode,
         tempo: input.tempo,
         pitchAccuracy: input.pitchAccuracy,
-        timingAccuracy: input.timingAccuracy,
+        timingAccuracy: input.timingAccuracy ?? 0,
         score: input.score,
         streak: input.streak,
         notesHit: input.notesHit,
@@ -926,6 +1049,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         xpAwarded: xp,
         noteResults: input.noteResults,
         createdAt: now,
+        ...(input.averageBpm !== undefined ? { averageBpm: input.averageBpm } : {}),
+        ...(input.speedPercent !== undefined ? { speedPercent: input.speedPercent } : {}),
+        ...(input.wrongAttempts?.length ? { wrongAttempts: input.wrongAttempts } : {}),
+        ...(input.skippedCount !== undefined ? { skippedCount: input.skippedCount } : {}),
+        ...(input.missedCount !== undefined ? { missedCount: input.missedCount } : {}),
+        ...(input.hesitationCount !== undefined
+          ? { hesitationCount: input.hesitationCount }
+          : {}),
       };
       draft.riffTakes = [take, ...draft.riffTakes].slice(0, 200);
 
@@ -943,15 +1074,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
 
+      const modeLabel =
+        input.mode === 'follow' ? 'Follow' : input.mode === 'perform' ? 'Perform' : 'Learn';
+      const detail =
+        input.mode === 'follow'
+          ? `Follow · ${Math.round(input.pitchAccuracy)}% accuracy · ${
+              typeof input.averageBpm === 'number'
+                ? `${Math.round(input.averageBpm)} BPM`
+                : 'speed —'
+            } · ${input.notesHit}/${input.notesTotal} notes${
+              input.wrongAttempts?.length
+                ? ` · ${input.wrongAttempts.length} wrong pitch${
+                    input.wrongAttempts.length === 1 ? '' : 'es'
+                  }`
+                : ''
+            }${xp > 0 ? ` · +${xp} XP` : ' · daily XP already claimed'}`
+          : `${modeLabel} · ${input.tempo} BPM · ${Math.round(
+              input.score,
+            )} score · ${Math.round(input.pitchAccuracy)}% pitch${
+              xp > 0 ? ` · +${xp} XP` : ' · daily XP already claimed'
+            }`;
+
       registerActivity(draft, now);
       addEvent(draft, {
         type: 'quest',
         title: `Riff Trainer · ${input.chartTitle}`,
-        detail: `${input.mode === 'perform' ? 'Perform' : 'Learn'} · ${input.tempo} BPM · ${Math.round(
-          input.score,
-        )} score · ${Math.round(input.pitchAccuracy)}% pitch${
-          xp > 0 ? ` · +${xp} XP` : ' · daily XP already claimed'
-        }`,
+        detail,
         xp: xp || undefined,
         skillId: 'guitar',
         createdAt: now,

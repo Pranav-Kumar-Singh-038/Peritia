@@ -5,7 +5,7 @@
 
 Peritia is a personal life-RPG that turns real-world skill development into a character sheet. Every skill has a 0–100 proficiency level, ten ranks, a metric profile, quests, and optional evidence. Practice earns XP, but rank gates require you to demonstrate the metrics.
 
-**Status:** v1 implemented — Android release APK built; Riff Trainer timed Learn/Perform grid, practice tempo, and scored results device-tested on a Pixel 9a
+**Status:** v1 implemented — Android release APK built; Riff Trainer adaptive Follow mode with separate accuracy/speed scoring device-tested on a Pixel 9a
 **Last updated:** 2026-12-22
 
 ---
@@ -128,7 +128,7 @@ In scope for v1:
 - Journal and history
 - Finance metric skill
 - JSON export/import
-- Guitar Riff Trainer: monophonic live pitch, Learn/Perform modes, one transcribed chart
+- Guitar Riff Trainer: monophonic live pitch, adaptive Follow mode with separate accuracy and speed, one transcribed chart plus custom riffs
 
 Out of scope for v1:
 
@@ -553,14 +553,14 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 |---|---|
 | `version` | Document version (`1`) |
 | `profile` | Name, character title, creation date, onboarding flag, demo flag |
-| `settings` | Currency, haptics, re-assessment reminders, Riff Trainer calibration, detection thresholds, active riff, per-riff practice tempos (`riffTempos`), and Tune mode multi-string/fretboard view |
+| `settings` | Currency, haptics, re-assessment reminders, Riff Trainer calibration, detection thresholds, active riff, legacy per-riff practice tempos (`riffTempos`, loaded but unused by Follow mode), and Tune mode multi-string/fretboard view |
 | `skills` | All nine skill definitions and states with embedded metrics, scores, level, XP, assessment date |
 | `activeSkillIds` | Planned v1.1: IDs of the skills the user has chosen to track; empty on a fresh character |
 | `activeQuests` | Current main and side quests, including step progress |
 | `customQuests` | User-created quest definitions |
 | `completions` | Quest completion history, notes, text evidence, XP, demo key |
 | `assessments` | Initial, re-assessment, and rank-trial history |
-| `riffTakes` | Riff Trainer takes: chart, mode, pitch/timing accuracy, score, per-note results, XP awarded |
+| `riffTakes` | Riff Trainer takes: chart, mode (`follow`, or legacy `learn`/`perform`), accuracy, score, per-note results, XP awarded; Follow takes also store reference tempo, `averageBpm`, `speedPercent`, `wrongAttempts`, `skippedCount`, `missedCount`, `hesitationCount`, and per-note timing/duration fields. Legacy fields stay readable |
 | `customRiffs` | User-recorded riff charts: notes, tempo, title, standard tuning, created date |
 | `financeCheckins` | Monthly finance snapshots and computed scores |
 | `dailyCheckins` | Sleep, nutrition, mood, and energy by date |
@@ -626,7 +626,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 | 13 | Settings | `SettingsScreen.tsx` | Name, currency, haptics, reminders, export/import, demo/reset |
 | 14 | Daily check-in | `DailyCheckinScreen.tsx` | Sleep, nutrition, mood, energy |
 | 15 | Finance check-in | `FinanceCheckinScreen.tsx` | Monthly finance values and score preview |
-| 16 | Riff Trainer | `RiffTrainerScreen.tsx` | Live guitar pitch trainer: mic check, calibration, Learn/Perform/Tune modes, multi-string fretboard, riff library, note-by-note recorder, results |
+| 16 | Riff Trainer | `RiffTrainerScreen.tsx` | Live guitar pitch trainer: mic check, calibration, adaptive Follow mode, Tune and Record modes, multi-string fretboard, riff library, note-by-note recorder, separate accuracy/speed results and bar review |
 | 17 | Recent Nutrition | `RecentNutritionScreen.tsx` | Recently recorded `nutrition.daily` receipts, source, known + additional numeric fields, units, local dates, explicit zeros, missing (`—`), corrections, tombstones, and no Vitality scoring changes |
 
 ### Navigation
@@ -642,27 +642,29 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 
 ### Riff Trainer (Guitar)
 
-The Guitar skill exposes a live **Riff Trainer** from its detail screen. It is a monophonic pitch-and-timing trainer, not a polyphonic chord recognizer.
+The Guitar skill exposes a live **Riff Trainer** from its detail screen. It is a monophonic adaptive pitch trainer, not a polyphonic chord recognizer.
 
-- **Chart:** “Ek Haseena Thi” lead line, transcribed by hand from the supplied Soundslice TAB screenshot. 24 bars, 4/4, 100 BPM, 90 notes on the high e, B, and G strings. Rhythm is simplified to one attack per beat so timing can be measured on a steady grid. Slides accept either endpoint.
-- **Input:** a local Expo native module (`modules/riff-audio`) records with Android `AudioRecord`, detects pitch with YIN, waits for stable pitch frames after each onset, segments notes, and emits Expo events. Audio is processed on-device and never uploaded.
-- **Practice tempo:** Learn and Perform share a saved practice tempo per riff, adjustable from 30 to 200 BPM in 5 BPM steps with a slider and 30/60/90/120 presets. Start slow at 30 BPM and step up toward 120 BPM or higher; the chart's own tempo remains the library reference. Each take stores the tempo it was played at.
-- **Learn mode:** four-beat count-in, then guided practice on the beat grid at the selected practice tempo. The line keeps moving when a note is late, wrong, or missed instead of stopping; each note is tracked, and the take ends with a score out of 100 (pitch 65% / timing 35%). A reference tone for the current note and a skip control are available. A skip counts as a missed note.
-- **Perform mode:** four-beat count-in, then the full line scrolls on the grid at the selected practice tempo. Pitch is 65% of the score, timing 35%. Timing is averaged across every chart note, so misses reduce it. A miss is recorded when a note is not played inside the hit window.
-- **Note tracking:** PERFECT (≤70 ms) and GOOD (≤160 ms) require the correct pitch inside the timing window. Correct pitches outside the good window within the late window are tracked as LATE; wrong pitches inside the wrong window as WRONG; notes never heard as MISSED. Results break down each grade and list notes to clean up.
-- **Tune mode:** a third trainer mode with a live six-string fretboard. The player selects one string, or enables multi-string dots and selects several, and the detected pitch appears as a dot at each selected string's fret with the note name, position, cents, frequency, confidence, and input level. A **Hold** control freezes the current note while settings are adjusted. The displayed note only switches after a new pitch persists, so transient noise does not make it flicker. The fretboard defaults to 0–24 and supports presets plus a custom start/end range. Detection controls cover input sensitivity (noise gate), minimum confidence, pitch tolerance, stable frames, and frequency range; settings persist and apply to Learn and Perform mode.
+- **Chart:** “Ek Haseena Thi” lead line, transcribed by hand from the supplied Soundslice TAB screenshot. 24 bars, 4/4, 100 BPM, 90 notes on the high e, B, and G strings. Rhythm is a practice simplification and the chart tempo is a reference, not a forced grid. Slides accept either endpoint.
+- **Input:** a local Expo native module (`modules/riff-audio`) records with Android `AudioRecord`, detects pitch with YIN, waits for stable pitch frames after each onset, segments notes, and emits Expo note-start and note-end events. Audio is processed on-device and never uploaded.
+- **Follow mode:** the main trainer mode replaced the timed Learn and Perform grids. There is no falling-note timeline, count-in, auto-miss, or fixed tempo grid. The tab waits on the current note and listens to the player's pace. Each detected monophonic note is aligned against the current tab note or one of the next six notes (`FOLLOW_LOOKAHEAD_NOTES = 6`): a match advances the cursor, matching a later note marks the intervening notes skipped, and a wrong pitch is recorded as a wrong attempt without advancing the cursor, so the player can retry the same note. Silence and long pauses do nothing. Slides accept either endpoint, and repeated pitches match the first available note.
+- **Accuracy and speed are separate:** accuracy is matched notes divided by total chart notes. Slow, clean playing stays at 100% accuracy. Speed comes from matched transitions: `60,000 × tab beat delta / onset interval`, stored per note with interval, beat distance, and local BPM, then weighted per bar and overall. Intervals slower than `FOLLOW_MAX_BEAT_MS` (2100 ms per beat) are treated as pauses and excluded from tempo. Speed is displayed as average BPM and as a percentage of the chart's reference tempo.
+- **Hesitation detection:** a transition is flagged as a hesitation when it exceeds the median of the last four recent local BPMs × 1.6 + 120 ms. Hesitation time is stored per note and counted per bar. Native `onNoteEnd` durations attach to matched hits and wrong attempts without changing scoring.
+- **Follow controls and tab feedback:** the live screen shows the current note (note name, string, fret, bar/beat, technique), the current bar plus next bar in a waiting TAB strip, live accuracy and speed, and heard-vs-expected pitch feedback. Controls are **Hear** (reference tone), **Skip** (marks the current note skipped and starts the next timing gap fresh), **Restart bar** (clears that bar's results and wrong attempts and returns the cursor to its first note while keeping earlier bars), and **Finish** (always available; unplayed notes become missed). Leaving mid-take offers Keep playing, Discard, or Finish. The player can also try a wrong pitch and retry the same note.
+- **Follow results:** separate accuracy and average BPM/the reference-tempo percentage rings, matched/skipped/missed/wrong-pitch/slow-spot counts, XP card, a focus list of unplayed, skipped, wrong-pitch, or hesitant notes with heard notes and extra hesitation time, and a bar-by-bar colored TAB review with matched/skipped/missed cells, per-bar BPM, slow bars, and wrong-pitch counts. Play again restarts Follow mode.
+- **Tune mode:** a separate trainer mode with a live six-string fretboard. The player selects one string, or enables multi-string dots and selects several, and the detected pitch appears as a dot at each selected string's fret with the note name, position, cents, frequency, confidence, and input level. A **Hold** control freezes the current note while settings are adjusted. The displayed note only switches after a new pitch persists, so transient noise does not make it flicker. The fretboard defaults to 0–24 and supports presets plus a custom start/end range. Detection controls cover input sensitivity (noise gate), minimum confidence, pitch tolerance, stable frames, and frequency range; settings persist and apply to Follow and Record mode.
 - **Riff library:** bundled charts plus custom riffs recorded on the device. The active riff is selected from the trainer lobby, shown in the hero, and remembered across sessions. Custom riffs are marked Custom and can be deleted; the bundled chart cannot.
 - **Record a riff:** open the recorder from the library, play notes one at a time into the mic, pause/resume capture, undo or delete individual notes, name the riff, set 60–180 BPM, and save it to the library. Each note is auto-placed at its lowest available fret in standard tuning and the riff uses one note per beat.
-- **Tile feedback:** chart tiles use the lane colour. A correctly played note briefly flashes as a faded light-grey tile at the hit line in both Learn and Perform modes, confirming the hit before it clears.
 - **Calibration:** `settings.riffCalibrationMs` compensates for Android input latency. Default 80 ms; adjustable in 10 ms steps from the trainer lobby.
-- **XP:** 10 XP for Learn and 15 XP for Perform, awarded once per chart per day. Takes also write a Journal event and count toward weekly XP and active days.
+- **XP and legacy takes:** Follow mode awards 15 XP once per chart per day and writes a Journal event with accuracy, speed, matched notes, and wrong-pitch count; takes count toward weekly XP and active days. Legacy Learn and Perform takes remain readable in history with their old labels, timed fields, and XP semantics (10 Learn / 15 Perform), but the timed modes are no longer offered. `settings.riffTempos` and the old timed helpers stay loadable for backward compatibility.
 - **No automatic certification:** riff takes are practice evidence only. Rank changes still require a metric re-assessment or rank trial.
 
 Current limits:
 
 - One bundled chart; no MIDI or MusicXML import.
-- Monophonic single-note lines only; strummed chords and polyphonic transcription are deferred.
-- The pitch matcher requires exact semitones (with slide endpoints accepted). Bends and vibrato are not scored.
+- Monophonic single-note lines only; Follow's first version assumes one note at a time, and strummed chords/polyphony are deferred.
+- The pitch matcher requires exact semitones (with slide endpoints accepted). Bends and vibrato are not scored; wrong pitches keep the cursor on the expected note.
+- Alignment looks ahead six notes; a skipped note further ahead is treated as a wrong pitch until its place in the tab is reached.
+- Follow speed depends on native note segmentation and calibration, and repeated pitches match the first available note rather than a later duplicate.
 - The chart rhythm is a practice simplification, not a note-for-note transcription of the recording.
 - Custom riffs are recorded monophonically at one note per beat and auto-placed at the lowest available fret; exact string/fret and rhythm are not captured.
 
@@ -692,7 +694,7 @@ The per-screen HTML mockup gate was superseded after the Character mockup was ap
 | 6 — History and backup | Complete | Journal, heatmap, badges, export/import, in-app reminders |
 | 7 — Polish | Complete | Haptics, empty states, toasts, loading, Android back handling |
 | 8 — Release build | Complete | Signed standalone APK built; on-device smoke test pending |
-| 9 — Riff Trainer | Complete | Live mic trainer, 90-note chart, Learn/Perform; debug APK installed and tested on a Pixel 9a |
+| 9 — Riff Trainer | Complete | Live mic trainer, 90-note chart, adaptive Follow mode with separate accuracy/speed; tested on a Pixel 9a. Timed Learn/Perform replaced and kept only as readable legacy takes |
 
 ### Release build (Android)
 
@@ -756,7 +758,7 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 ### Build status
 
 - TypeScript: `npx tsc --noEmit` passes.
-- Expo health: `npx expo-doctor` passes 20/20.
+- Expo health: `npx expo-doctor` currently reports 7 pre-existing patch-level dependency version mismatches (Expo SDK 58 expected versions); no project-code check fails. Earlier release checks passed 20/20 before those dependency versions drifted.
 - Prebuild: Android project generated successfully.
 - Release APK: **built successfully** on 2026-11-22 in 30m 44s.
 - APK size: 85,044,677 bytes (~81.1 MiB).
@@ -766,10 +768,21 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 - ABI coverage: ARM64, ARMv7, x86, and x86_64 native libraries present.
 - SHA-256: `405666da64cd137d35f6793e422209117ea14da220b373cb7482852adce7cb6d`.
 - Debug APK with Riff Trainer: **built successfully** on 2026-11-25 (`:app:assembleDebug`, 1m 35s incremental). The local `riff-audio` Expo module is autolinked and its Kotlin/`AudioRecord`/YIN code compiles into the APK. Artifact: `android/app/build/outputs/apk/debug/app-debug.apk` (debug builds load JS from Metro; use `npm run android` when testing).
-- Tune mode / library build: `:riff-audio:compileDebugKotlin` and `:app:assembleDebug` pass after adding the runtime `configure` function, multi-string Tune mode, riff library, and note-by-note recorder. The debug APK was rebuilt on 2026-11-27; on-device testing of the new Tune mode, multi-string dots, and recorder is still pending.
+- Tune mode / library build: `:riff-audio:compileDebugKotlin` and `:app:assembleDebug` pass after adding the runtime `configure` function, multi-string Tune mode, riff library, and note-by-note recorder. The debug APK was rebuilt on 2026-11-27; Tune live pitch detection was re-verified on-device with the 2026-12-22 build, while multi-string dots and the recorder remain pending on-device verification.
 - Metro bundle: `npx expo export --platform android` succeeds (2,986 modules, 4.8 MB Hermes bundle), confirming the trainer screen and native-module wrapper resolve at runtime.
 - Riff Trainer chart: 90 notes across the high e, B, and G strings; bar 20 corrected to four G-string notes and bar 23 corrected to B7→B5.
-- Riff Trainer on-device test: **passed on a Pixel 9a** (Android 17, 1080×2424) on 2026-11-26. The debug APK installed, the mic permission was granted, and Metro loaded the trainer over `adb reverse`.
+- Follow-mode release APK: rebuilt successfully on 2026-12-22 (`npm run android:release`) and installed over the existing app with saved data preserved.
+- Follow mode on-device test: **passed on a Pixel 9a** (Android 17, 1080×2424) on 2026-12-22 using the release APK and host-speaker test tones.
+  - Lobby and compatibility: the trainer lobby showed the Follow mode card and calibration controls, and the three existing Learn/Perform takes remained readable with their legacy labels and fields.
+  - Live Follow screen: showed the current note (note name, string, fret, bar/beat, technique), waiting TAB strip, separate accuracy and speed readouts, heard-vs-expected wrong-pitch feedback, and Hear/Skip/Restart bar/Finish controls.
+  - Matching and lookahead: host-speaker tones produced matched notes, a wrong pitch kept the cursor on the expected note, and matching a later note inside the 6-note lookahead recorded the intervening note as skipped.
+  - Pauses and timing: a 9-second silence was ignored by speed, and a 41 BPM slow run still reported separate accuracy and speed without changing accuracy.
+  - Controls: Restart bar cleared bar 2 results and wrong attempts and returned the cursor to bar 2 beat 1; manual Skip advanced the cursor and counted a skip; the leave prompt offered Keep playing/Discard/Finish and Keep playing returned to the take.
+  - Results and history: Finish saved the take and showed separate accuracy and average BPM rings, matched/skipped/missed/wrong-pitch/slow-spot chips, a focus list with heard notes and hesitation, bar-by-bar colored TAB review with per-bar BPM/wrong counts, the daily-XP-already-claimed state, and a recent `Follow · N% accuracy` entry.
+  - Tune check: Tune mode still detected a host-speaker G5 at 100% sink volume; quiet ambient input can produce stray low-pitch detections, so on-device testing used loud clean tones.
+  - Test input was host-speaker tones rather than a real guitar; a play-through with an actual guitar is still recommended.
+- Legacy timed-mode on-device test: **passed on a Pixel 9a** (Android 17, 1080×2424) on 2026-11-26 (before Learn/Perform were replaced by Follow mode). The debug APK installed, the mic permission was granted, and Metro loaded the trainer over `adb reverse`.
+  - Superseded: the Learn/Perform timed modes, count-in, and hit-line grading described below are no longer offered; legacy takes remain readable.
   - Input check: level meter tracked host-speaker tones; E4 (test tone) and G5 (784 Hz) were detected and cleared when the tone stopped.
   - Learn mode: G5 advanced the first note, G5 was rejected with a WRONG judgement when F#5 was expected, Hear played a 3-second reference tone, and Skip advanced the chart.
   - Learn completion: the remaining notes were skipped to reach results; the take saved with pitch accuracy, note review, a +10 XP toast, and “+10 XP to Guitar”.
@@ -779,7 +792,7 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
   - Calibration: 80→90→80 ms with the +/− controls, persisted as “Settings updated.”
   - Results: Play again restarted the count-in; quitting mid-run returned to the lobby with the mic still on. Recent takes and “Personal best · 2” appeared in both the lobby and the Guitar detail screen.
   - Test input was host-speaker tones rather than a real guitar; a play-through with an actual guitar is still recommended.
-- Results copy: pitch-matched notes that fall outside the good timing window are shown as “pitches matched” rather than “notes hit”, avoiding a contradiction with the MISSED timing chip.
+- Legacy timed-mode results copy: pitch-matched notes that fall outside the good timing window were shown as “pitches matched” rather than “notes hit”; Follow mode replaced this with its separate accuracy/speed results.
 - The existing `dist/Peritia-1.0.0.apk` predates the Riff Trainer; rebuild the release before sideloading a standalone APK with the trainer.
 - On-device smoke test: Riff Trainer flow verified; the broader app smoke test remains pending.
 
@@ -869,13 +882,13 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 | 2026-11-25 | Live audio uses a local Expo native module | Accepted | Android `AudioRecord` + YIN in `modules/riff-audio`; no cloud audio and no extra JS audio dependency |
 | 2026-11-25 | First chart transcribed from the supplied Soundslice screenshot | Accepted | “Ek Haseena Thi” lead line, 24 bars, 90 notes, high e/B/G, 100 BPM; MIDI export was unavailable |
 | 2026-11-25 | Riff charts use a steady one-attack-per-beat grid | Accepted | Keeps timing measurable; the original performance is freer than the trainer grid |
-| 2026-11-25 | Riff Trainer awards practice XP only | Accepted | 10 Learn / 15 Perform once per chart per day; takes never certify a rank |
+| 2026-11-25 | Riff Trainer awards practice XP only | Superseded | Legacy XP: 10 Learn / 15 Perform once per chart per day; replaced by Follow mode's 15 XP once per chart per day. Takes still never certify a rank |
 | 2026-11-25 | Riff Trainer renders only the strings used by the chart | Accepted | Three lanes for the first chart; the lane renderer expands to six strings |
-| 2026-11-25 | Riff timing accuracy is diluted by missed notes | Accepted | Timing is summed across every chart note, so a partial run cannot score highly on timing alone |
+| 2026-11-25 | Riff timing accuracy is diluted by missed notes | Superseded | Legacy timed takes only; Follow mode reports accuracy and speed separately from matched transitions |
 | 2026-11-25 | Riff note onsets wait for stable pitch frames | Accepted | Avoids committing to noisy pick transients; the original attack timestamp is preserved |
-| 2026-11-26 | Riff Trainer device-tested on a Pixel 9a | Verified | Debug APK installed; mic, Learn, Perform, count-in, calibration, results, daily XP cap, and Journal integration passed |
-| 2026-11-26 | Perform results report “pitches matched” | Accepted | A pitch-correct note outside the good timing window still counts toward pitch accuracy but is not a clean “note hit” |
-| 2026-11-27 | Riff Trainer tiles flash on correct hits | Accepted | Correctly played notes briefly show a faded light-grey tile at the hit line in Learn and Perform modes; base tiles use a stronger lane tint |
+| 2026-11-26 | Riff Trainer device-tested on a Pixel 9a | Verified | Debug APK installed; mic, Learn, Perform, count-in, calibration, results, daily XP cap, and Journal integration passed. Covered the legacy timed modes later replaced by Follow mode |
+| 2026-11-26 | Perform results report “pitches matched” | Superseded | Legacy timed Perform results only; Follow results are generated by adaptive note alignment |
+| 2026-11-27 | Riff Trainer tiles flash on correct hits | Superseded | Legacy Learn/Perform hit-line tiles; Follow mode shows a waiting TAB strip with played/skipped/missed states instead |
 | 2026-11-27 | Riff Trainer Tune mode added | Accepted | Third mode opens a live six-string fretboard with manual string selection, note name/position/cents readout, 0–24 default range with presets and custom start/end |
 | 2026-11-27 | Riff detection thresholds are runtime-configurable | Accepted | Native `riff-audio` module exposes noise gate, confidence, stability frames, pitch tolerance, and frequency range; settings persist in `AppState.settings` and apply on-device |
 | 2026-11-27 | Tune mode stability pass | Accepted | Fixed-height readouts and status area, pitch-switch hysteresis, and a Hold control to freeze the note keep the screen still while adjusting settings |
@@ -886,7 +899,12 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 | 2026-12-05 | Skill Atlas implemented as the Skills tab | Accepted | Albion-style radial board with category hubs, progress rings, rank-trial markers, pan, zoom controls, selection detail, and a roster fallback. Display-only; no unlock or respec mechanics |
 | 2026-12-10 | FitBook read-only nutrition receipt adapter | Accepted | `src/logic/fitBookImport.ts` ports FitBook `mealAwareFieldExpr`, unit conversion, schema-v61 nutrition fields, local-day grouping, and `nutrition.daily` receipts. Verified against synthetic FitBook-shaped SQLite. Persistence, merge, UI, shadow scoring, and Vitality integration remain open |
 | 2026-12-10 | Phase 1 persisted nutrition receipts + recent display | Accepted | Added backward-compatible `nutritionReceipts`, pure `mergeReceipts`, `AppProvider.mergeReceipts`, `RecentNutritionScreen`, source `dedupeKey`, `recordedAt`, `sourceApp`, `localDate`, `payload`, `sourceRecordIds`, `provenance`, corrections, tombstones, omitted-vs-zero preservation, 14-day recency, tests. No Vitality or rank-gate scoring changed; automatic source sync not added |
-| 2026-12-22 | Riff Trainer Learn mode runs on a timed grid | Accepted | Superseded the waiting Learn mode: Learn and Perform both use a four-beat count-in and the selected practice tempo; late, wrong, and missed notes are tracked without stopping, and every take scores out of 100 (pitch 65% / timing 35%). Practice tempo is stored per riff (`settings.riffTempos`, 30–200 BPM) |
+| 2026-12-22 | Riff Trainer Learn mode runs on a timed grid | Superseded | Superseded later the same day by adaptive Follow mode below; both timed Learn/Perform modes and practice-tempo scoring were replaced. Kept here because legacy takes and `riffTempos` remain loadable |
+| 2026-12-22 | Riff Trainer replaces timed Learn/Perform with adaptive Follow mode | Accepted | One free-time Follow mode waits on each tab note; no falling-note timeline, count-in, auto-miss, or fixed tempo grid. Tune and Record remain. Monophonic-first scope; legacy `learn`/`perform` takes and `settings.riffTempos` stay readable |
+| 2026-12-22 | Follow mode aligns notes against tab order | Accepted | Current note or 6-note lookahead; matching ahead marks intervening notes skipped; wrong pitch records `wrongAttempts` without advancing; silence/pauses do nothing; slide endpoints accepted; Finish marks remaining notes missed |
+| 2026-12-22 | Follow mode reports accuracy and speed separately | Accepted | Accuracy = matched / total notes. Speed = local BPM from tab beat delta / onset interval, weighted per bar and overall; pauses slower than 2100 ms per beat are ignored; hesitation = > median(last 4 local BPMs) × 1.6 + 120 ms; slow clean playing stays at 100% accuracy |
+| 2026-12-22 | Follow mode controls, bar review, and XP | Accepted | Hear, Skip (resets timing anchor), Restart bar (clears that bar's results and wrong attempts), Finish, and leave prompt (Keep playing/Discard/Finish); results show separate accuracy/BPM rings, focus list, and bar-by-bar TAB review; 15 XP once per chart per day; Journal records accuracy/speed/notes |
+| 2026-12-22 | Follow mode device-tested on a Pixel 9a | Verified | Release APK installed over existing data; verified lobby/legacy takes, live accuracy/speed, wrong-pitch retention with heard/expected, 6-note skip-ahead, pause exclusion, Restart bar, manual Skip, leave prompt, Finish/results, focus list, bar-by-bar TAB review, daily XP state, and Tune tone detection using host-speaker tones; real-guitar play-through still recommended |
 
 ---
 

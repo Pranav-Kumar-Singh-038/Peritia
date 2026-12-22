@@ -10,7 +10,6 @@ import React, {
 } from 'react';
 import {
   Alert,
-  Animated,
   BackHandler,
   PermissionsAndroid,
   Platform,
@@ -19,12 +18,12 @@ import {
   Text,
   TextInput,
   View,
-  type LayoutChangeEvent,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   RiffAudio,
   isRiffAudioAvailable,
+  type RiffNoteEndEvent,
   type RiffNoteEvent,
 } from '../../modules/riff-audio';
 import { AppIcon } from '../components/AppIcon';
@@ -48,32 +47,34 @@ import {
   STRING_LABELS,
 } from '../data/riffCharts';
 import {
-  RIFF_MAX_TEMPO,
-  RIFF_MIN_TEMPO,
-  RIFF_TEMPO_STEP,
   buildRiffChartFromNotes,
-  clampRiffTempo,
-  formatTimingMs,
   fretForMidiOnString,
-  isPitchAccepted,
   midiToFrequency,
   midiToNoteName,
   minRmsToDb,
   placeMidiOnGuitar,
-  riffNoteGrade,
-  riffTempoForChart,
   sensitivityToMinRms,
   slideLabel,
   stringLabel,
-  summarizeRiffResults,
-  type RiffSummary,
 } from '../logic/riff';
+import {
+  createFollowRun,
+  finishFollowRun,
+  processFollowNote,
+  recordFollowNoteEnd,
+  restartFollowBar,
+  skipFollowNote,
+  summarizeFollowRun,
+  type RiffFollowFeedback,
+  type RiffFollowRun,
+  type RiffFollowSummary,
+} from '../logic/riffFollow';
 import { useApp } from '../state/AppState';
 import { colors, fonts, radii } from '../theme';
 import type {
   AppSettings,
   RiffChart,
-  RiffMode,
+  RiffFollowWrongAttempt,
   RiffNote,
   RiffNoteGrade,
   RiffNoteResult,
@@ -82,13 +83,8 @@ import type {
 import { formatDate } from '../utils/date';
 import { clamp } from '../utils/format';
 
-const HIT_WINDOW_MS = 260;
-const WRONG_WINDOW_MS = 140;
-const LATE_WINDOW_MS = 500;
-const FALL_BEATS = 4;
-const COUNT_IN_BEATS = 4;
-const DEBOUNCE_MS = 110;
 const RECORD_DEBOUNCE_MS = 240;
+const FOLLOW_DEBOUNCE_MS = 90;
 const TUNE_SWITCH_MS = 160;
 const STRING_NUMBERS = [1, 2, 3, 4, 5, 6];
 const DEFAULT_TUNE_STRINGS = [1];
@@ -111,36 +107,36 @@ const LANE_COLORS: Record<number, string> = {
   6: colors.green,
 };
 
-const GRADE_COLOR: Record<RiffNoteGrade, string> = {
+const FOLLOW_GRADE_COLOR: Partial<Record<RiffNoteGrade, string>> = {
+  hit: colors.teal,
+  skipped: colors.gold,
+  missed: colors.rose,
+  miss: colors.rose,
+  wrong: colors.rose,
   perfect: colors.gold2,
   good: colors.teal,
   late: colors.gold,
-  miss: colors.rose,
-  wrong: colors.rose,
 };
 
-const GRADE_LABEL: Record<RiffNoteGrade, string> = {
+const FOLLOW_GRADE_LABEL: Partial<Record<RiffNoteGrade, string>> = {
+  hit: 'MATCHED',
+  skipped: 'SKIPPED',
+  missed: 'MISSED',
+  miss: 'MISSED',
+  wrong: 'WRONG',
   perfect: 'PERFECT',
   good: 'GOOD',
   late: 'LATE',
-  miss: 'MISSED',
-  wrong: 'WRONG',
 };
 
-type Phase = 'lobby' | 'countin' | 'playing' | 'tune' | 'record' | 'results';
+type Phase = 'lobby' | 'follow' | 'tune' | 'record' | 'results';
 
 type MicStatus = 'idle' | 'starting' | 'on' | 'denied' | 'error' | 'unavailable';
 
 interface RiffEngine {
   phase: Phase;
-  mode: RiffMode;
-  tempo: number;
-  startTime: number;
   startedAt: number;
-  cursor: number;
-  learnIndex: number;
-  results: Record<number, RiffNoteResult>;
-  lastResultAt: number;
+  run: RiffFollowRun;
   lastHandledAt: number;
 }
 
@@ -148,6 +144,16 @@ interface SavedTake {
   take: RiffTake;
   xp: number;
   levelsGained: number;
+}
+
+type FollowFeedbackView =
+  | (Extract<RiffFollowFeedback, { kind: 'hit' }> & { key: number })
+  | (Extract<RiffFollowFeedback, { kind: 'wrong' }> & { key: number });
+
+interface FollowResultState {
+  summary: RiffFollowSummary;
+  run: RiffFollowRun;
+  saved: SavedTake | null;
 }
 
 interface TuneDetection {
@@ -167,38 +173,10 @@ interface RecordedRiffNote {
 function createEngine(): RiffEngine {
   return {
     phase: 'lobby',
-    mode: 'learn',
-    tempo: EK_HASEENA_THI.tempo,
-    startTime: 0,
     startedAt: 0,
-    cursor: 0,
-    learnIndex: 0,
-    results: {},
-    lastResultAt: 0,
+    run: createFollowRun(),
     lastHandledAt: 0,
   };
-}
-
-function missResult(index: number, note: RiffNote): RiffNoteResult {
-  return {
-    index,
-    expectedMidi: note.midi,
-    pitchCorrect: false,
-    timingScore: 0,
-    grade: 'miss',
-  };
-}
-
-function lateWindowForTempo(tempo: number): number {
-  const beatMs = 60000 / Math.max(1, tempo);
-  return Math.max(160, Math.min(LATE_WINDOW_MS, beatMs - HIT_WINDOW_MS));
-}
-
-function firstUngraded(results: Record<number, RiffNoteResult>, total: number): number {
-  for (let index = 0; index < total; index += 1) {
-    if (!results[index]) return index;
-  }
-  return total;
 }
 
 function scoreColor(score: number): string {
@@ -207,12 +185,60 @@ function scoreColor(score: number): string {
   return colors.rose;
 }
 
-function scoreLabel(score: number): string {
-  if (score >= 92) return 'Flawless';
-  if (score >= 80) return 'Clean run';
-  if (score >= 62) return 'Solid take';
-  if (score >= 40) return 'Getting there';
-  return 'Keep at it';
+function accuracyLabel(accuracy: number, speedPercent: number | null): string {
+  if (accuracy >= 96) {
+    return speedPercent !== null && speedPercent >= 95
+      ? 'Clean and up to speed'
+      : speedPercent !== null
+        ? 'Clean at your pace'
+        : 'Clean take';
+  }
+  if (accuracy >= 85) return 'Strong take';
+  if (accuracy >= 65) return 'Getting there';
+  if (accuracy >= 35) return 'Keep shaping it';
+  return 'Start with the tab';
+}
+
+function followGradeColor(grade: RiffNoteGrade): string {
+  return FOLLOW_GRADE_COLOR[grade] ?? colors.faint;
+}
+
+function followGradeLabel(grade: RiffNoteGrade): string {
+  return FOLLOW_GRADE_LABEL[grade] ?? grade.toUpperCase();
+}
+
+function liveFollowStats(run: RiffFollowRun): {
+  hits: number;
+  totalProcessed: number;
+  averageBpm: number | null;
+} {
+  let hits = 0;
+  let totalProcessed = 0;
+  let intervalBeats = 0;
+  let intervalMs = 0;
+  for (const result of Object.values(run.results)) {
+    totalProcessed += 1;
+    if (result.grade === 'hit') {
+      hits += 1;
+      if (
+        typeof result.intervalBeats === 'number' &&
+        result.intervalBeats > 0 &&
+        typeof result.intervalMs === 'number' &&
+        result.intervalMs > 0
+      ) {
+        intervalBeats += result.intervalBeats;
+        intervalMs += result.intervalMs;
+      }
+    }
+  }
+  return {
+    hits,
+    totalProcessed,
+    averageBpm:
+      intervalBeats > 0 && intervalMs > 0
+        ? (60000 * intervalBeats) / intervalMs
+        : null,
+  };
 }
 
 export function RiffTrainerScreen({
@@ -246,53 +272,29 @@ export function RiffTrainerScreen({
     [chart.notes],
   );
   const calibration = state?.settings.riffCalibrationMs ?? 80;
-  const practiceTempo = riffTempoForChart(
-    state?.settings.riffTempos,
-    chart.id,
-    chart.tempo,
-  );
-  const endBeat = useMemo(() => {
-    const lastEnd = chart.notes.reduce(
-      (max, note) => Math.max(max, note.startBeat + note.durationBeats),
-      0,
-    );
-    return Math.min(chart.totalBeats, lastEnd + 1.5);
-  }, [chart]);
 
   const engineRef = useRef<RiffEngine>(createEngine());
   const finishRunRef = useRef<() => void>(() => {});
   const handleNoteRef = useRef<(event: RiffNoteEvent) => void>(() => {});
-  const judgementTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleNoteEndRef = useRef<(event: RiffNoteEndEvent) => void>(() => {});
   const finishTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const countInTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressUntilRef = useRef(0);
   const lastPitchRef = useRef<number | null>(null);
   const pitchClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hitFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recordPausedRef = useRef(false);
   const tuneDisplayMidiRef = useRef<number | null>(null);
   const tuneCandidateRef = useRef<{ midi: number; since: number } | null>(null);
 
   const [, forceRender] = useReducer((value: number) => value + 1, 0);
   const [phase, setPhase] = useState<Phase>('lobby');
-  const [lastMode, setLastMode] = useState<RiffMode>('learn');
   const [micStatus, setMicStatus] = useState<MicStatus>('idle');
   const [micError, setMicError] = useState<string | null>(null);
   const [levelDb, setLevelDb] = useState(-90);
   const [detected, setDetected] = useState<{ midi: number; confidence: number } | null>(null);
-  const [judgement, setJudgement] = useState<{
-    grade: RiffNoteGrade;
-    timingMs?: number;
-    key: number;
-  } | null>(null);
-  const [learnIndex, setLearnIndex] = useState(0);
-  const [resultCount, setResultCount] = useState(0);
-  const [hitFlash, setHitFlash] = useState<{ index: number; key: number } | null>(null);
+  const [feedback, setFeedback] = useState<FollowFeedbackView | null>(null);
+  const [result, setResult] = useState<FollowResultState | null>(null);
   const [tuneDetected, setTuneDetected] = useState<TuneDetection | null>(null);
-  const [wrongMidi, setWrongMidi] = useState<number | null>(null);
-  const [track, setTrack] = useState({ width: 0, height: 0 });
-  const [summary, setSummary] = useState<RiffSummary | null>(null);
-  const [saved, setSaved] = useState<SavedTake | null>(null);
   const [recordNotes, setRecordNotes] = useState<RecordedRiffNote[]>([]);
   const [recordTitle, setRecordTitle] = useState('');
   const [recordTempo, setRecordTempo] = useState(100);
@@ -336,43 +338,27 @@ export function RiffTrainerScreen({
     setTuneDetected(null);
   }, []);
 
-  const clearJudgement = useCallback(() => {
-    if (judgementTimerRef.current) {
-      clearTimeout(judgementTimerRef.current);
-      judgementTimerRef.current = null;
+  const clearFeedback = useCallback(() => {
+    if (feedbackTimerRef.current) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
     }
   }, []);
 
-  const showJudgement = useCallback(
-    (grade: RiffNoteGrade, timingMs?: number) => {
-      clearJudgement();
-      setJudgement({ grade, timingMs, key: Date.now() });
-      judgementTimerRef.current = setTimeout(() => setJudgement(null), 620);
+  const showFeedback = useCallback(
+    (next: RiffFollowFeedback) => {
+      clearFeedback();
+      setFeedback({ ...next, key: Date.now() });
+      feedbackTimerRef.current = setTimeout(
+        () => {
+          feedbackTimerRef.current = null;
+          setFeedback(null);
+        },
+        next.kind === 'wrong' ? 1500 : 1000,
+      );
     },
-    [clearJudgement],
+    [clearFeedback],
   );
-
-  const clearHitFlash = useCallback(() => {
-    if (hitFlashTimerRef.current) {
-      clearTimeout(hitFlashTimerRef.current);
-      hitFlashTimerRef.current = null;
-    }
-    setHitFlash(null);
-  }, []);
-
-  const flashHit = useCallback((index: number) => {
-    if (hitFlashTimerRef.current) clearTimeout(hitFlashTimerRef.current);
-    setHitFlash({ index, key: Date.now() });
-    hitFlashTimerRef.current = setTimeout(() => {
-      hitFlashTimerRef.current = null;
-      setHitFlash(null);
-    }, 300);
-  }, []);
-
-  const clearCountIn = useCallback(() => {
-    for (const timer of countInTimersRef.current) clearTimeout(timer);
-    countInTimersRef.current = [];
-  }, []);
 
   const clearFinishTimer = useCallback(() => {
     if (finishTimerRef.current) {
@@ -381,72 +367,64 @@ export function RiffTrainerScreen({
     }
   }, []);
 
-  const scheduleCountIn = useCallback(
-    (startTime: number, tempo: number) => {
-      clearCountIn();
-      const beatMs = 60000 / tempo;
-      for (let beat = 0; beat < COUNT_IN_BEATS; beat += 1) {
-        const delay = Math.max(0, startTime - (COUNT_IN_BEATS - beat) * beatMs - Date.now());
-        const timer = setTimeout(() => {
-          RiffAudio.playTone(beat === 0 ? 1046.5 : 784, 70);
-        }, delay);
-        countInTimersRef.current.push(timer);
-      }
+  const scheduleFinish = useCallback(
+    (delayMs: number) => {
+      clearFinishTimer();
+      finishTimerRef.current = setTimeout(() => {
+        finishTimerRef.current = null;
+        finishRunRef.current();
+      }, delayMs);
     },
-    [clearCountIn],
+    [clearFinishTimer],
   );
 
   const finishRun = useCallback(() => {
     const engine = engineRef.current;
-    if (
-      engine.phase === 'results' ||
-      engine.phase === 'lobby' ||
-      engine.phase === 'tune' ||
-      engine.phase === 'record'
-    ) {
-      return;
-    }
+    if (engine.phase !== 'follow') return;
     clearFinishTimer();
-    clearCountIn();
-    clearJudgement();
-    clearHitFlash();
-    engine.phase = 'results';
-    for (let index = 0; index < chart.notes.length; index += 1) {
-      if (!engine.results[index]) engine.results[index] = missResult(index, chart.notes[index]);
-    }
-    const noteResults = chart.notes.map((_, index) => engine.results[index]);
-    const nextSummary = summarizeRiffResults(chart, engine.results);
-    const result = saveRiffTake({
+    clearFeedback();
+    setFeedback(null);
+    const now = Date.now();
+    const finished = finishFollowRun(engine.run, chart, now);
+    const nextSummary = summarizeFollowRun(finished, chart);
+    const saved = saveRiffTake({
       chartId: chart.id,
       chartTitle: chart.title,
-      mode: engine.mode,
-      tempo: engine.tempo,
+      mode: 'follow',
+      tempo: chart.tempo,
       pitchAccuracy: nextSummary.pitchAccuracy,
-      timingAccuracy: nextSummary.timingAccuracy,
-      score: nextSummary.score,
+      timingAccuracy: 0,
+      score: Math.round(nextSummary.pitchAccuracy),
       streak: nextSummary.streak,
       notesHit: nextSummary.notesHit,
       notesTotal: nextSummary.notesTotal,
-      durationMs: Math.max(0, Date.now() - engine.startedAt),
+      durationMs: nextSummary.durationMs,
       calibrationMs: calibration,
-      noteResults,
+      noteResults: chart.notes.map(
+        (_, index) => finished.results[index],
+      ),
+      averageBpm: nextSummary.averageBpm ?? undefined,
+      speedPercent: nextSummary.speedPercent ?? undefined,
+      wrongAttempts: finished.wrongAttempts,
+      skippedCount: nextSummary.skipped,
+      missedCount: nextSummary.missed,
+      hesitationCount: nextSummary.hesitationCount,
     });
+    engine.phase = 'results';
+    engine.run = finished;
     RiffAudio.stop().catch(() => {});
     setMicStatus('idle');
     setDetected(null);
     resetTuneDisplay();
     setLevelDb(-90);
-    setSummary(nextSummary);
-    setSaved(result);
+    setResult({ summary: nextSummary, run: finished, saved });
     setPhase('results');
     forceRender();
   }, [
     calibration,
     chart,
-    clearCountIn,
+    clearFeedback,
     clearFinishTimer,
-    clearHitFlash,
-    clearJudgement,
     resetTuneDisplay,
     saveRiffTake,
   ]);
@@ -472,71 +450,49 @@ export function RiffTrainerScreen({
         return;
       }
 
-      if (engine.phase !== 'playing') return;
-      if (now - engine.lastHandledAt < DEBOUNCE_MS) return;
+      if (engine.phase !== 'follow') return;
+      if (now - engine.lastHandledAt < FOLLOW_DEBOUNCE_MS) return;
 
-      const beatMs = 60000 / Math.max(1, engine.tempo);
-      const lateWindow = engine.mode === 'learn' ? lateWindowForTempo(engine.tempo) : HIT_WINDOW_MS;
-      const eventTime = event.startMs - calibration;
-      let bestIndex = -1;
-      let bestDelta = 0;
-      for (let index = engine.cursor; index < chart.notes.length; index += 1) {
-        if (engine.results[index]) continue;
-        const expected = engine.startTime + chart.notes[index].startBeat * beatMs;
-        const delta = eventTime - expected;
-        if (delta < -HIT_WINDOW_MS) break;
-        if (
-          delta <= lateWindow &&
-          Math.abs(delta) <= Math.max(HIT_WINDOW_MS, lateWindow) &&
-          (bestIndex < 0 || Math.abs(delta) < Math.abs(bestDelta))
-        ) {
-          bestIndex = index;
-          bestDelta = delta;
-        }
-      }
-      if (bestIndex < 0) return;
-
-      const note = chart.notes[bestIndex];
-      const accepted = isPitchAccepted(note, detectedMidi);
-      if (!accepted && Math.abs(bestDelta) > WRONG_WINDOW_MS) return;
-
+      const outcome = processFollowNote(engine.run, chart, event, {
+        calibrationMs: calibration,
+      });
+      if (!outcome.feedback) return;
       engine.lastHandledAt = now;
-      const timingScore = accepted
-        ? clamp(1 - Math.abs(bestDelta) / 220, 0, 1)
-        : 0;
-      const grade = riffNoteGrade(bestDelta, accepted);
-      engine.results[bestIndex] = {
-        index: bestIndex,
-        expectedMidi: note.midi,
-        detectedMidi,
-        pitchCorrect: accepted,
-        timingMs: Math.round(bestDelta),
-        timingScore,
-        grade,
-      };
-      engine.cursor = firstUngraded(engine.results, chart.notes.length);
-      engine.learnIndex = engine.cursor;
-      engine.lastResultAt = now;
-      setLearnIndex(engine.cursor);
-      setResultCount(Object.keys(engine.results).length);
-      if (accepted) {
-        setWrongMidi(null);
-        flashHit(bestIndex);
-      } else {
-        setWrongMidi(detectedMidi);
+      engine.run = outcome.run;
+      const nextFeedback = outcome.feedback;
+      showFeedback(nextFeedback);
+      if (engine.run.cursor >= chart.notes.length) {
+        scheduleFinish(800);
       }
-      showJudgement(grade, bestDelta);
       forceRender();
     },
-    [calibration, chart.notes, flashHit, showJudgement],
+    [calibration, chart, scheduleFinish, showFeedback],
   );
 
   useEffect(() => {
     handleNoteRef.current = handleNote;
   }, [handleNote]);
 
+  const handleNoteEnd = useCallback(
+    (event: RiffNoteEndEvent) => {
+      const engine = engineRef.current;
+      if (engine.phase !== 'follow') return;
+      engine.run = recordFollowNoteEnd(engine.run, event, {
+        calibrationMs: calibration,
+      });
+    },
+    [calibration],
+  );
+
+  useEffect(() => {
+    handleNoteEndRef.current = handleNoteEnd;
+  }, [handleNoteEnd]);
+
   useEffect(() => {
     const noteSub = RiffAudio.addNoteListener((event) => handleNoteRef.current(event));
+    const noteEndSub = RiffAudio.addNoteEndListener((event) =>
+      handleNoteEndRef.current(event),
+    );
     const levelSub = RiffAudio.addLevelListener((event) => {
       setLevelDb((previous) => (Math.abs(previous - event.db) < 0.8 ? previous : event.db));
       if (event.db < -65) {
@@ -612,55 +568,12 @@ export function RiffTrainerScreen({
         pitchClearTimerRef.current = null;
       }
       noteSub?.remove();
+      noteEndSub?.remove();
       levelSub?.remove();
       pitchSub?.remove();
       errorSub?.remove();
     };
   }, []);
-
-  useEffect(() => {
-    if (phase !== 'countin' && phase !== 'playing') return;
-    const interval = setInterval(() => {
-      const now = Date.now();
-      const engine = engineRef.current;
-      if (engine.phase === 'countin' && now >= engine.startTime) {
-        engine.phase = 'playing';
-        setPhase('playing');
-      }
-      if (engine.phase === 'playing') {
-        let changed = false;
-        const beatMs = 60000 / Math.max(1, engine.tempo);
-        const graceMs =
-          engine.mode === 'learn' ? lateWindowForTempo(engine.tempo) : HIT_WINDOW_MS + 60;
-        for (let index = engine.cursor; index < chart.notes.length; index += 1) {
-          if (engine.results[index]) continue;
-          const expected = engine.startTime + chart.notes[index].startBeat * beatMs;
-          if (now - calibration > expected + graceMs) {
-            engine.results[index] = missResult(index, chart.notes[index]);
-            engine.lastResultAt = now;
-            changed = true;
-          } else {
-            break;
-          }
-        }
-        if (changed) {
-          engine.cursor = firstUngraded(engine.results, chart.notes.length);
-          engine.learnIndex = engine.cursor;
-          setLearnIndex(engine.cursor);
-          setResultCount(Object.keys(engine.results).length);
-          setWrongMidi(null);
-        }
-        const allGraded = engine.cursor >= chart.notes.length;
-        const endAt = engine.startTime + endBeat * beatMs;
-        if ((allGraded && now - engine.lastResultAt > 900) || now > endAt + 1500) {
-          finishRunRef.current();
-          return;
-        }
-      }
-      forceRender();
-    }, 50);
-    return () => clearInterval(interval);
-  }, [calibration, chart.notes, endBeat, phase]);
 
   const ensureMic = useCallback(async (): Promise<boolean> => {
     if (RiffAudio.isRecording()) {
@@ -681,14 +594,14 @@ export function RiffTrainerScreen({
           {
             title: 'Microphone access',
             message:
-              'Peritia listens to your guitar to score pitch and timing. Audio is processed on this device and is never uploaded.',
+              'Peritia listens to your guitar to follow the tab and measure accuracy and speed. Audio is processed on this device and is never uploaded.',
             buttonPositive: 'Allow',
             buttonNegative: 'Not now',
           },
         );
         if (permission !== PermissionsAndroid.RESULTS.GRANTED) {
           setMicStatus('denied');
-          setMicError('Microphone permission is required for live scoring.');
+          setMicError('Microphone permission is required for Follow mode.');
           return false;
         }
       }
@@ -702,71 +615,42 @@ export function RiffTrainerScreen({
     }
   }, []);
 
-  const startRun = useCallback(
-    async (mode: RiffMode) => {
-      const ready = await ensureMic();
-      if (!ready) return;
-      clearJudgement();
-      clearCountIn();
-      clearFinishTimer();
-      clearHitFlash();
-      suppressUntilRef.current = 0;
-      const now = Date.now();
-      const tempo = clampRiffTempo(practiceTempo);
-      const engine = engineRef.current;
-      engine.phase = 'countin';
-      engine.mode = mode;
-      engine.tempo = tempo;
-      engine.startTime = now + COUNT_IN_BEATS * (60000 / tempo);
-      engine.startedAt = now;
-      engine.cursor = 0;
-      engine.learnIndex = 0;
-      engine.results = {};
-      engine.lastResultAt = 0;
-      engine.lastHandledAt = 0;
-      setLastMode(mode);
-      setSummary(null);
-      setSaved(null);
-      setJudgement(null);
-      setWrongMidi(null);
-      setLearnIndex(0);
-      setResultCount(0);
-      resetTuneDisplay();
-      setPhase(engine.phase);
-      scheduleCountIn(engine.startTime, tempo);
-      forceRender();
-    },
-    [
-      clearCountIn,
-      clearFinishTimer,
-      clearHitFlash,
-      clearJudgement,
-      ensureMic,
-      practiceTempo,
-      resetTuneDisplay,
-      scheduleCountIn,
-    ],
-  );
+  const startFollow = useCallback(async () => {
+    const ready = await ensureMic();
+    if (!ready) return;
+    clearFeedback();
+    clearFinishTimer();
+    setFeedback(null);
+    suppressUntilRef.current = 0;
+    const engine = engineRef.current;
+    const now = Date.now();
+    engine.phase = 'follow';
+    engine.startedAt = now;
+    engine.run = createFollowRun(now, chart.id);
+    engine.lastHandledAt = 0;
+    setResult(null);
+    resetTuneDisplay();
+    setPhase('follow');
+    forceRender();
+  }, [
+    chart.id,
+    clearFeedback,
+    clearFinishTimer,
+    ensureMic,
+    resetTuneDisplay,
+  ]);
 
   const quitToLobby = useCallback(() => {
     const engine = engineRef.current;
     engine.phase = 'lobby';
-    engine.mode = 'learn';
-    engine.results = {};
-    engine.cursor = 0;
-    engine.learnIndex = 0;
-    engine.startTime = 0;
-    clearJudgement();
-    clearCountIn();
+    engine.startedAt = 0;
+    engine.run = createFollowRun();
+    engine.lastHandledAt = 0;
+    clearFeedback();
     clearFinishTimer();
-    clearHitFlash();
+    setFeedback(null);
+    setResult(null);
     setPhase('lobby');
-    setSummary(null);
-    setSaved(null);
-    setJudgement(null);
-    setWrongMidi(null);
-    setLearnIndex(0);
-    setResultCount(0);
     setRecordNotes([]);
     setRecordTitle('');
     setRecordTempo(100);
@@ -774,59 +658,99 @@ export function RiffTrainerScreen({
     recordPausedRef.current = false;
     resetTuneDisplay();
     forceRender();
-  }, [
-    clearCountIn,
-    clearFinishTimer,
-    clearHitFlash,
-    clearJudgement,
-    resetTuneDisplay,
-  ]);
+  }, [clearFeedback, clearFinishTimer, resetTuneDisplay]);
+
+  const leaveFollow = useCallback(() => {
+    const engine = engineRef.current;
+    if (engine.phase !== 'follow') return;
+    const started = engine.run.cursor > 0 || engine.run.wrongAttempts.length > 0;
+    if (!started) {
+      RiffAudio.stop().catch(() => {});
+      setMicStatus('idle');
+      setDetected(null);
+      setLevelDb(-90);
+      quitToLobby();
+      return;
+    }
+    Alert.alert(
+      'Leave Follow mode?',
+      'Finish saves this take. Discard drops it and leaves the tab where it is.',
+      [
+        { text: 'Keep playing', style: 'cancel' },
+        {
+          text: 'Discard',
+          style: 'destructive',
+          onPress: () => {
+            RiffAudio.stop().catch(() => {});
+            setMicStatus('idle');
+            setDetected(null);
+            setLevelDb(-90);
+            quitToLobby();
+          },
+        },
+        { text: 'Finish take', onPress: () => finishRunRef.current() },
+      ],
+    );
+  }, [quitToLobby]);
+
+  const skipCurrent = useCallback(() => {
+    const engine = engineRef.current;
+    if (engine.phase !== 'follow') return;
+    engine.run = skipFollowNote(engine.run, chart);
+    setFeedback(null);
+    if (engine.run.cursor >= chart.notes.length) {
+      scheduleFinish(500);
+    }
+    forceRender();
+  }, [chart, scheduleFinish]);
+
+  const restartCurrentBar = useCallback(() => {
+    const engine = engineRef.current;
+    if (engine.phase !== 'follow') return;
+    clearFinishTimer();
+    engine.run = restartFollowBar(engine.run, chart);
+    setFeedback(null);
+    forceRender();
+  }, [chart, clearFinishTimer]);
+
+  const playReference = useCallback((midi: number) => {
+    suppressUntilRef.current = Date.now() + 1000;
+    RiffAudio.playTone(midiToFrequency(midi), 700);
+  }, []);
+
+  const hearCurrent = useCallback(() => {
+    const run = engineRef.current.run;
+    const note = chart.notes[run.cursor];
+    if (note) playReference(note.midi);
+  }, [chart.notes, playReference]);
+
+  const testTone = useCallback(() => {
+    RiffAudio.playTone(midiToFrequency(64), 800);
+  }, []);
 
   const startTune = useCallback(async () => {
-    clearJudgement();
-    clearCountIn();
+    clearFeedback();
     clearFinishTimer();
-    clearHitFlash();
     const engine = engineRef.current;
     engine.phase = 'tune';
-    engine.mode = 'learn';
-    engine.results = {};
-    engine.cursor = 0;
-    engine.learnIndex = 0;
-    engine.startTime = 0;
     engine.startedAt = 0;
+    engine.run = createFollowRun();
+    engine.lastHandledAt = 0;
+    setFeedback(null);
     setPhase('tune');
-    setSummary(null);
-    setSaved(null);
-    setJudgement(null);
-    setWrongMidi(null);
-    setLearnIndex(0);
-    setResultCount(0);
+    setResult(null);
     resetTuneDisplay();
     forceRender();
     await ensureMic();
-  }, [
-    clearCountIn,
-    clearFinishTimer,
-    clearHitFlash,
-    clearJudgement,
-    ensureMic,
-    resetTuneDisplay,
-  ]);
+  }, [clearFeedback, clearFinishTimer, ensureMic, resetTuneDisplay]);
 
   const startRecording = useCallback(async () => {
-    clearJudgement();
-    clearCountIn();
+    clearFeedback();
     clearFinishTimer();
-    clearHitFlash();
     const engine = engineRef.current;
     engine.phase = 'record';
-    engine.mode = 'learn';
-    engine.results = {};
-    engine.cursor = 0;
-    engine.learnIndex = 0;
-    engine.startTime = 0;
     engine.startedAt = 0;
+    engine.run = createFollowRun();
     engine.lastHandledAt = 0;
     suppressUntilRef.current = 0;
     recordPausedRef.current = false;
@@ -835,20 +759,14 @@ export function RiffTrainerScreen({
     setRecordTempo(100);
     setRecordPaused(false);
     setPhase('record');
-    setSummary(null);
-    setSaved(null);
-    setJudgement(null);
-    setWrongMidi(null);
-    setLearnIndex(0);
-    setResultCount(0);
+    setResult(null);
+    setFeedback(null);
     resetTuneDisplay();
     forceRender();
     await ensureMic();
   }, [
-    clearCountIn,
+    clearFeedback,
     clearFinishTimer,
-    clearHitFlash,
-    clearJudgement,
     ensureMic,
     resetTuneDisplay,
     state?.customRiffs.length,
@@ -929,18 +847,15 @@ export function RiffTrainerScreen({
     (id: string) => {
       setActiveChartId(id);
       updateSettings({ riffActiveChartId: id }, { silent: true });
-      clearJudgement();
+      clearFeedback();
       clearFinishTimer();
       setPhase('lobby');
-      setSummary(null);
-      setSaved(null);
-      setWrongMidi(null);
-      setLearnIndex(0);
-      setResultCount(0);
+      setResult(null);
+      setFeedback(null);
       resetTuneDisplay();
       forceRender();
     },
-    [clearFinishTimer, clearJudgement, resetTuneDisplay, updateSettings],
+    [clearFeedback, clearFinishTimer, resetTuneDisplay, updateSettings],
   );
 
   const confirmDeleteRiff = useCallback(
@@ -962,30 +877,6 @@ export function RiffTrainerScreen({
     [activeChartId, deleteRiffChart],
   );
 
-  const skipLearnNote = useCallback(() => {
-    const engine = engineRef.current;
-    if (engine.phase !== 'playing' || engine.mode !== 'learn') return;
-    const index = firstUngraded(engine.results, chart.notes.length);
-    if (index >= chart.notes.length) return;
-    engine.results[index] = missResult(index, chart.notes[index]);
-    engine.cursor = firstUngraded(engine.results, chart.notes.length);
-    engine.learnIndex = engine.cursor;
-    engine.lastResultAt = Date.now();
-    setLearnIndex(engine.cursor);
-    setResultCount(Object.keys(engine.results).length);
-    setWrongMidi(null);
-    forceRender();
-  }, [chart.notes]);
-
-  const playReference = useCallback((midi: number) => {
-    suppressUntilRef.current = Date.now() + 900;
-    RiffAudio.playTone(midiToFrequency(midi), 700);
-  }, []);
-
-  const testTone = useCallback(() => {
-    RiffAudio.playTone(midiToFrequency(64), 800);
-  }, []);
-
   const toggleMic = useCallback(async () => {
     if (micStatus === 'on') {
       await RiffAudio.stop();
@@ -1005,52 +896,25 @@ export function RiffTrainerScreen({
     [calibration, updateSettings],
   );
 
-  const setPracticeTempo = useCallback(
-    (tempo: number) => {
-      const next = clampRiffTempo(tempo);
-      const current = state?.settings.riffTempos ?? {};
-      if (current[chart.id] === next) return;
-      updateSettings(
-        { riffTempos: { ...current, [chart.id]: next } },
-        { silent: true },
-      );
-    },
-    [chart.id, state?.settings.riffTempos, updateSettings],
-  );
-
   useEffect(
     () => () => {
-      clearJudgement();
-      clearCountIn();
+      clearFeedback();
       clearFinishTimer();
-      clearHitFlash();
       RiffAudio.stop().catch(() => {});
     },
-    [clearCountIn, clearFinishTimer, clearHitFlash, clearJudgement],
+    [clearFeedback, clearFinishTimer],
   );
 
-  const onTrackLayout = useCallback((event: LayoutChangeEvent) => {
-    const { width, height } = event.nativeEvent.layout;
-    setTrack((previous) =>
-      previous.width === width && previous.height === height ? previous : { width, height },
-    );
-  }, []);
-
-  if (phase === 'results' && summary) {
+  if (phase === 'results' && result) {
     return (
       <ResultsView
         chart={chart}
-        summary={summary}
-        saved={saved}
-        mode={lastMode}
-        tempo={saved?.take.tempo ?? engineRef.current.tempo}
+        summary={result.summary}
+        run={result.run}
+        saved={result.saved}
         onBack={onBack}
-        onReplay={() => startRun(lastMode)}
+        onReplay={() => startFollow()}
         onReview={() => quitToLobby()}
-        noteResults={
-          saved?.take.noteResults ??
-          chart.notes.map((_, index) => engineRef.current.results[index])
-        }
       />
     );
   }
@@ -1093,39 +957,30 @@ export function RiffTrainerScreen({
     );
   }
 
-  if (phase === 'countin' || phase === 'playing') {
+  if (phase === 'follow') {
     return (
-      <GameView
+      <FollowView
         chart={chart}
-        lanes={lanes}
-        mode={engineRef.current.mode}
-        phase={phase}
-        engine={engineRef.current}
-        tempo={engineRef.current.tempo}
-        calibration={calibration}
-        track={track}
-        onTrackLayout={onTrackLayout}
-        judgement={judgement}
+        run={engineRef.current.run}
+        feedback={feedback}
         detected={detected}
         levelDb={levelDb}
         micStatus={micStatus}
         micError={micError}
-        learnIndex={learnIndex}
-        resultCount={resultCount}
-        wrongMidi={wrongMidi}
-        hitFlash={hitFlash}
-        onQuit={quitToLobby}
-        onSkip={skipLearnNote}
-        onHear={() => {
-          const note = chart.notes[learnIndex];
-          if (note) playReference(note.midi);
-        }}
+        calibration={calibration}
+        onQuit={leaveFollow}
+        onSkip={skipCurrent}
+        onRestartBar={restartCurrentBar}
+        onFinish={() => finishRunRef.current()}
+        onHear={hearCurrent}
       />
     );
   }
 
   const micOn = micStatus === 'on';
   const level = clamp((levelDb + 60) / 55, 0, 1);
+  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const bars = Math.max(1, Math.ceil(chart.totalBeats / beatsPerBar));
 
   return (
     <Screen bottomPadding={40}>
@@ -1166,20 +1021,20 @@ export function RiffTrainerScreen({
           </View>
         </View>
         <View style={styles.heroChips}>
-          <Pill label={`${chart.totalBeats / 4} BARS`} color={colors.muted} />
+          <Pill label={`${bars} BARS`} color={colors.muted} />
           <Pill label={`${chart.notes.length} NOTES`} color={colors.muted} />
-          <Pill label={`${practiceTempo} BPM`} color={colors.muted} />
+          <Pill label={`${chart.tempo} BPM REF`} color={colors.muted} />
           <Pill label={`${lanes.length} STRINGS`} color={colors.muted} />
         </View>
         <Text style={styles.heroBody}>
-          Learn and Perform both run on a beat grid at your practice tempo. Late, wrong, or
-          missed notes are tracked instead of stopping the run, and every take ends with a
-          score out of 100. Nothing leaves the device.
+          Follow mode listens as you play, waits on each note, and aligns your pitch to the
+          tab. Accuracy and speed are reported separately, so slow and clean counts. Nothing
+          leaves the device.
         </Text>
         {bestTake > 0 ? (
           <View style={styles.bestRow}>
             <AppIcon name="trophy" size={12} color={colors.gold} />
-            <Text style={styles.bestText}>Personal best · {bestTake} score</Text>
+            <Text style={styles.bestText}>Personal best · {Math.round(bestTake)}</Text>
           </View>
         ) : null}
       </LinearGradient>
@@ -1219,7 +1074,7 @@ export function RiffTrainerScreen({
                   {item.title}
                 </Text>
                 <Text style={styles.libraryMeta} numberOfLines={1}>
-                  {item.notes.length} notes · {item.tempo} BPM ·{' '}
+                  {item.notes.length} notes · {item.tempo} BPM ref ·{' '}
                   {custom ? 'Custom' : 'Bundled'}
                 </Text>
               </View>
@@ -1362,17 +1217,10 @@ export function RiffTrainerScreen({
           </Pressable>
         </View>
         <Text style={styles.calibrationHint}>
-          Hits reading late? Raise this by 10–20 ms. Hits reading early? Lower it. 60–100 ms is
-          typical for Android audio input.
+          Compensates for Android audio input delay when measuring your playing pace. 60–100 ms
+          is typical.
         </Text>
       </Card>
-
-      <SectionHeader title="Practice tempo" note={`${practiceTempo} BPM`} />
-      <PracticeTempoCard
-        tempo={practiceTempo}
-        chartTempo={chart.tempo}
-        onChange={setPracticeTempo}
-      />
 
       <SectionHeader title="Choose a mode" note={`${chart.notes.length} notes`} />
       <Card style={styles.modeCard} accent={colors.teal}>
@@ -1387,50 +1235,25 @@ export function RiffTrainerScreen({
           />
           <View style={styles.modeCopy}>
             <View style={styles.modeTitleRow}>
-              <Text style={styles.modeTitle}>Learn mode</Text>
-              <Pill label="GUIDED" color={colors.teal} background={colors.tealSoft} border={colors.tealBorder} />
+              <Text style={styles.modeTitle}>Follow mode</Text>
+              <Pill
+                label="ADAPTIVE"
+                color={colors.teal}
+                background={colors.tealSoft}
+                border={colors.tealBorder}
+              />
             </View>
             <Text style={styles.modeBody}>
-              Four-beat count-in, then guided practice at {practiceTempo} BPM. The line keeps
-              moving when a note is late, wrong, or missed, and every note is tracked toward a
-              score out of 100. Hear the current note or skip it while you learn.
+              No count-in, timer, or falling notes. The tab waits on the current note, listens at
+              your pace, jumps ahead when you skip, and keeps the cursor on a wrong pitch. Finish
+              whenever you like; speed is measured only from the notes you play.
             </Text>
           </View>
         </View>
         <GoldButton
-          label="Start Learn mode"
+          label="Start Follow mode"
           icon="play"
-          onPress={() => startRun('learn')}
-          disabled={micStatus === 'unavailable'}
-        />
-      </Card>
-
-      <Card style={styles.modeCard} accent={colors.gold}>
-        <View style={styles.modeHead}>
-          <IconBubble
-            icon="timer"
-            size={40}
-            iconSize={18}
-            color={colors.gold}
-            background={colors.goldSoft}
-            border={colors.goldBorder}
-          />
-          <View style={styles.modeCopy}>
-            <View style={styles.modeTitleRow}>
-              <Text style={styles.modeTitle}>Perform mode</Text>
-              <Pill label="TIMED" color={colors.gold} background={colors.goldSoft} border={colors.goldBorder} />
-            </View>
-            <Text style={styles.modeBody}>
-              A four-beat count-in, then the full line scrolls at {practiceTempo} BPM. Pitch is
-              65% of the score, timing 35%; late, wrong, and missed notes are all tracked. Ten
-              clean takes beat one lucky one.
-            </Text>
-          </View>
-        </View>
-        <GoldButton
-          label="Start Perform mode"
-          icon="play"
-          onPress={() => startRun('perform')}
+          onPress={() => startFollow()}
           disabled={micStatus === 'unavailable'}
         />
       </Card>
@@ -1468,36 +1291,62 @@ export function RiffTrainerScreen({
       <SectionHeader title="Recent takes" note={`${recentTakes.length} recent`} />
       <Card style={styles.card}>
         {recentTakes.length ? (
-          recentTakes.map((take, index) => (
-            <View
-              key={take.id}
-              style={[styles.takeRow, index === recentTakes.length - 1 && styles.takeRowLast]}
-            >
-              <View style={styles.takeScore}>
-                <Text style={[styles.takeScoreText, { color: scoreColor(take.score) }]}>
-                  {Math.round(take.score)}
-                </Text>
+          recentTakes.map((take, index) => {
+            const isFollow = take.mode === 'follow';
+            const speedText =
+              isFollow && typeof take.averageBpm === 'number'
+                ? `${Math.round(take.averageBpm)} BPM${
+                    typeof take.speedPercent === 'number'
+                      ? ` · ${Math.round(take.speedPercent)}% of chart`
+                      : ''
+                  }`
+                : null;
+            return (
+              <View
+                key={take.id}
+                style={[styles.takeRow, index === recentTakes.length - 1 && styles.takeRowLast]}
+              >
+                <View style={styles.takeScore}>
+                  <Text
+                    style={[
+                      styles.takeScoreText,
+                      {
+                        color: scoreColor(
+                          isFollow ? take.pitchAccuracy : take.score,
+                        ),
+                      },
+                    ]}
+                  >
+                    {Math.round(isFollow ? take.pitchAccuracy : take.score)}
+                  </Text>
+                </View>
+                <View style={styles.takeCopy}>
+                  <Text style={styles.takeTitle}>
+                    {isFollow
+                      ? `Follow · ${Math.round(take.pitchAccuracy)}% accuracy`
+                      : `${take.mode === 'learn' ? 'Learn' : 'Perform'} · ${take.tempo} BPM`}
+                  </Text>
+                  <Text style={styles.takeMeta}>
+                    {isFollow
+                      ? `${speedText ?? 'Speed —'} · ${formatDate(take.createdAt, 'short')}`
+                      : `${Math.round(take.pitchAccuracy)}% pitch${
+                          take.timingAccuracy > 0
+                            ? ` · ${Math.round(take.timingAccuracy)}% timing`
+                            : ''
+                        } · ${formatDate(take.createdAt, 'short')}`}
+                  </Text>
+                </View>
+                <Pill
+                  label={take.xpAwarded > 0 ? `+${take.xpAwarded} XP` : 'PRACTICE'}
+                  color={take.xpAwarded > 0 ? colors.gold : colors.faint}
+                  background={
+                    take.xpAwarded > 0 ? colors.goldSoft : 'rgba(255,255,255,0.04)'
+                  }
+                  border={take.xpAwarded > 0 ? colors.goldBorder : colors.border}
+                />
               </View>
-              <View style={styles.takeCopy}>
-                <Text style={styles.takeTitle}>
-                  {take.mode === 'learn' ? 'Learn' : 'Perform'} · {take.tempo} BPM
-                </Text>
-                <Text style={styles.takeMeta}>
-                  {Math.round(take.pitchAccuracy)}% pitch
-                  {take.mode === 'perform' || take.timingAccuracy > 0
-                    ? ` · ${Math.round(take.timingAccuracy)}% timing`
-                    : ''}{' '}
-                  · {formatDate(take.createdAt, 'short')}
-                </Text>
-              </View>
-              <Pill
-                label={take.xpAwarded > 0 ? `+${take.xpAwarded} XP` : 'PRACTICE'}
-                color={take.xpAwarded > 0 ? colors.gold : colors.faint}
-                background={take.xpAwarded > 0 ? colors.goldSoft : 'rgba(255,255,255,0.04)'}
-                border={take.xpAwarded > 0 ? colors.goldBorder : colors.border}
-              />
-            </View>
-          ))
+            );
+          })
         ) : (
           <View style={styles.emptyTakes}>
             <AppIcon name="guitar" size={20} color={colors.faint} />
@@ -1511,93 +1360,12 @@ export function RiffTrainerScreen({
       <View style={styles.footerNote}>
         <AppIcon name="info" size={12} color={colors.faint} />
         <Text style={styles.footerText}>
-          Practice XP is awarded once per chart per day (10 Learn / 15 Perform). Takes feed your
-          journal and quest evidence; they never certify a rank on their own.
+          Follow practice XP is awarded once per chart per day (+15). Legacy Learn and Perform
+          takes remain in your history. Takes feed your journal and quest evidence; they never
+          certify a rank on their own.
         </Text>
       </View>
     </Screen>
-  );
-}
-
-function PracticeTempoCard({
-  tempo,
-  chartTempo,
-  onChange,
-}: {
-  tempo: number;
-  chartTempo: number;
-  onChange: (tempo: number) => void;
-}) {
-  const [draft, setDraft] = useState(tempo);
-  useEffect(() => setDraft(tempo), [tempo]);
-
-  const commit = (value: number) => {
-    const next = clampRiffTempo(value);
-    setDraft(next);
-    onChange(next);
-  };
-
-  return (
-    <Card style={styles.card} accent={colors.gold}>
-      <View style={styles.calibrationRow}>
-        <Pressable
-          onPress={() => commit(tempo - RIFF_TEMPO_STEP)}
-          style={({ pressed }) => [styles.stepButton, pressed && styles.pressed]}
-          accessibilityLabel="Reduce practice tempo"
-        >
-          <AppIcon name="minus" size={15} color={colors.text} />
-        </Pressable>
-        <View style={styles.calibrationValue}>
-          <Text style={styles.calibrationNumber}>{Math.round(draft)}</Text>
-          <Text style={styles.calibrationUnit}>BPM practice · chart {chartTempo}</Text>
-        </View>
-        <Pressable
-          onPress={() => commit(tempo + RIFF_TEMPO_STEP)}
-          style={({ pressed }) => [styles.stepButton, pressed && styles.pressed]}
-          accessibilityLabel="Increase practice tempo"
-        >
-          <AppIcon name="plus" size={15} color={colors.text} />
-        </Pressable>
-      </View>
-      <Slider
-        style={styles.slider}
-        minimumValue={RIFF_MIN_TEMPO}
-        maximumValue={RIFF_MAX_TEMPO}
-        step={RIFF_TEMPO_STEP}
-        value={draft}
-        onValueChange={setDraft}
-        onSlidingComplete={commit}
-        minimumTrackTintColor={colors.gold}
-        maximumTrackTintColor="rgba(255,255,255,0.1)"
-        thumbTintColor={colors.gold}
-      />
-      <View style={styles.presetRow}>
-        {[30, 60, 90, 120].map((preset) => {
-          const active = Math.round(draft) === preset;
-          return (
-            <Pressable
-              key={preset}
-              onPress={() => commit(preset)}
-              style={({ pressed }) => [
-                styles.presetChip,
-                active && styles.presetChipActive,
-                pressed && styles.pressed,
-              ]}
-              accessibilityLabel={`Set practice tempo to ${preset} BPM`}
-            >
-              <Text style={[styles.presetChipText, active && styles.presetChipTextActive]}>
-                {preset}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-      <Text style={styles.calibrationHint}>
-        Both Learn and Perform use this grid speed and score pitch at 65% and timing at 35%, out
-        of 100. Start slow, like 30 BPM, and step up toward 120 or higher. Saved per riff; works
-        from {RIFF_MIN_TEMPO} to {RIFF_MAX_TEMPO} BPM.
-      </Text>
-    </Card>
   );
 }
 
@@ -2533,92 +2301,180 @@ function RiffRecorderView({
   );
 }
 
-function GameView({
+function FollowTabStrip({
   chart,
-  lanes,
-  mode,
-  phase,
-  engine,
-  tempo,
-  calibration,
-  track,
-  onTrackLayout,
-  judgement,
+  run,
+  cursor,
+}: {
+  chart: RiffChart;
+  run: RiffFollowRun;
+  cursor: number;
+}) {
+  const total = chart.notes.length;
+  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const lastNoteBar =
+    total > 0
+      ? Math.floor(chart.notes[total - 1].startBeat / beatsPerBar)
+      : 0;
+  const totalBars = Math.max(
+    1,
+    Math.ceil(
+      Math.max(chart.totalBeats, (lastNoteBar + 1) * beatsPerBar) / beatsPerBar,
+    ),
+  );
+  const focusIndex = Math.min(cursor, Math.max(0, total - 1));
+  const currentBar =
+    total > 0 ? Math.floor(chart.notes[focusIndex].startBeat / beatsPerBar) : 0;
+  const visibleBars = [currentBar, currentBar + 1].filter(
+    (bar) => bar >= 0 && bar < totalBars,
+  );
+  const strings = useMemo(
+    () => [...new Set(chart.notes.map((note) => note.string))].sort((a, b) => a - b),
+    [chart.notes],
+  );
+
+  const cellNotes = new Map<string, { note: RiffNote; index: number }>();
+  chart.notes.forEach((note, index) => {
+    const bar = Math.floor(note.startBeat / beatsPerBar);
+    if (!visibleBars.includes(bar)) return;
+    const beat = Math.round(note.startBeat - bar * beatsPerBar);
+    if (beat < 0 || beat >= beatsPerBar) return;
+    cellNotes.set(`${bar}:${note.string}:${beat}`, { note, index });
+  });
+
+  if (!strings.length) return null;
+
+  return (
+    <View style={styles.followTab}>
+      <View style={styles.followTabHeadRow}>
+        <View style={styles.followTabLabelCell} />
+        {visibleBars.map((bar) => (
+          <View key={bar} style={styles.followTabBarHead}>
+            <Text style={styles.followTabBarText}>
+              BAR {bar + 1}
+              {bar === currentBar ? ' · NOW' : ''}
+            </Text>
+          </View>
+        ))}
+      </View>
+      {strings.map((string) => (
+        <View key={string} style={styles.followTabStringRow}>
+          <View style={styles.followTabLabelCell}>
+            <Text
+              style={[
+                styles.followTabStringLabel,
+                { color: LANE_COLORS[string] ?? colors.muted },
+              ]}
+            >
+              {stringLabel(string)}
+            </Text>
+          </View>
+          {visibleBars.map((bar) => (
+            <View key={bar} style={styles.followTabBarCells}>
+              {Array.from({ length: beatsPerBar }).map((_, beat) => {
+                const cell = cellNotes.get(`${bar}:${string}:${beat}`);
+                const noteResult = cell ? run.results[cell.index] : undefined;
+                const isCurrent = cell?.index === cursor;
+                const color = noteResult
+                  ? followGradeColor(noteResult.grade)
+                  : isCurrent
+                    ? colors.gold2
+                    : undefined;
+                return (
+                  <View
+                    key={beat}
+                    style={[
+                      styles.followTabCell,
+                      isCurrent && styles.followTabCellCurrent,
+                      noteResult && color
+                        ? {
+                            backgroundColor: `${color}1f`,
+                            borderColor: `${color}88`,
+                          }
+                        : null,
+                    ]}
+                  >
+                    {cell ? (
+                      <>
+                        <Text
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.55}
+                          style={[
+                            styles.followTabFret,
+                            isCurrent && styles.followTabFretCurrent,
+                            noteResult && color ? { color } : null,
+                          ]}
+                        >
+                          {slideLabel(cell.note)}
+                        </Text>
+                        {isCurrent ? <View style={styles.followTabDot} /> : null}
+                      </>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function FollowView({
+  chart,
+  run,
+  feedback,
   detected,
   levelDb,
   micStatus,
   micError,
-  learnIndex,
-  resultCount,
-  wrongMidi,
-  hitFlash,
+  calibration,
   onQuit,
   onSkip,
+  onRestartBar,
+  onFinish,
   onHear,
 }: {
   chart: RiffChart;
-  lanes: number[];
-  mode: RiffMode;
-  phase: Phase;
-  engine: RiffEngine;
-  tempo: number;
-  calibration: number;
-  track: { width: number; height: number };
-  onTrackLayout: (event: LayoutChangeEvent) => void;
-  judgement: { grade: RiffNoteGrade; timingMs?: number; key: number } | null;
+  run: RiffFollowRun;
+  feedback: FollowFeedbackView | null;
   detected: { midi: number; confidence: number } | null;
   levelDb: number;
   micStatus: MicStatus;
   micError: string | null;
-  learnIndex: number;
-  resultCount: number;
-  wrongMidi: number | null;
-  hitFlash: { index: number; key: number } | null;
+  calibration: number;
   onQuit: () => void;
   onSkip: () => void;
+  onRestartBar: () => void;
+  onFinish: () => void;
   onHear: () => void;
 }) {
   const insets = useSafeAreaInsets();
-  const now = Date.now();
   const total = chart.notes.length;
-  const beatMs = 60000 / Math.max(1, tempo);
-  const trackHeight = track.height || 420;
-  const laneWidth = track.width > 0 ? track.width / lanes.length : 0;
-  const hitLine = trackHeight * 0.76;
-  const beatPx = Math.max(44, (hitLine - 18) / FALL_BEATS);
-  const tileHeight = Math.max(26, beatPx - 6);
-  const currentBeat =
-    engine.startTime > 0 ? (now - engine.startTime) / beatMs : 0;
-  const currentNote = chart.notes[learnIndex];
-  const remainingCountIn = Math.max(
-    1,
-    Math.ceil((engine.startTime - now) / beatMs),
-  );
-  const hits = Object.values(engine.results).filter((result) => result.pitchCorrect).length;
+  const cursor = run.cursor;
+  const currentNote = chart.notes[cursor];
+  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const currentBarNumber = currentNote
+    ? Math.floor(currentNote.startBeat / beatsPerBar) + 1
+    : null;
+  const currentBeatNumber = currentNote
+    ? Math.round(currentNote.startBeat) % beatsPerBar + 1
+    : null;
+  const live = liveFollowStats(run);
+  const accuracy = total > 0 ? (live.hits / total) * 100 : 0;
+  const speedSub =
+    live.averageBpm !== null && chart.tempo > 0
+      ? `${Math.round((live.averageBpm / chart.tempo) * 100)}% of ${chart.tempo} BPM ref`
+      : 'plays after the first note';
   const level = clamp((levelDb + 60) / 55, 0, 1);
-
-  const hitAnim = useRef(new Animated.Value(0)).current;
-  const flashNote = hitFlash ? chart.notes[hitFlash.index] : undefined;
-  const flashLane = flashNote ? lanes.indexOf(flashNote.string) : -1;
-
-  useEffect(() => {
-    if (!hitFlash) return;
-    hitAnim.setValue(0);
-    Animated.timing(hitAnim, {
-      toValue: 1,
-      duration: 300,
-      useNativeDriver: true,
-    }).start();
-  }, [hitAnim, hitFlash]);
-
-  const hitScale = hitAnim.interpolate({
-    inputRange: [0, 0.35, 1],
-    outputRange: [1.12, 1.04, 1],
-  });
-  const hitOpacity = hitAnim.interpolate({
-    inputRange: [0, 0.55, 1],
-    outputRange: [1, 0.9, 0],
-  });
+  const micOn = micStatus === 'on';
+  const feedbackColor = feedback
+    ? feedback.kind === 'hit'
+      ? colors.teal
+      : colors.rose
+    : colors.faint;
 
   return (
     <View style={styles.gameRoot}>
@@ -2633,264 +2489,223 @@ function GameView({
           <Pressable
             onPress={onQuit}
             style={({ pressed }) => [styles.gameQuit, pressed && styles.pressed]}
-            accessibilityLabel="Leave the run"
+            accessibilityLabel="Leave Follow mode"
+            accessibilityRole="button"
           >
             <AppIcon name="x" size={17} color={colors.text} />
           </Pressable>
           <View style={styles.gameTitles}>
             <Text style={styles.gameTitle}>{chart.title}</Text>
             <Text style={styles.gameSub}>
-              {mode === 'perform' ? 'PERFORM' : 'LEARN'} · {tempo} BPM
+              FOLLOW · {chart.tempo} BPM REFERENCE
             </Text>
           </View>
           <View style={styles.gameScore}>
             <Text style={styles.gameScoreValue}>
-              {resultCount}
+              {Math.min(cursor, total)}
               <Text style={styles.gameScoreTotal}>/{total}</Text>
             </Text>
-            <Text style={styles.gameScoreLabel}>{`${hits} HITS`}</Text>
+            <Text style={styles.gameScoreLabel}>TAB</Text>
           </View>
         </View>
 
         <View style={styles.gameProgress}>
           <ProgressBar
-            progress={total > 0 ? resultCount / total : 0}
-            color={mode === 'perform' ? colors.gold : colors.teal}
+            progress={total > 0 ? Math.min(cursor, total) / total : 0}
+            color={colors.gold2}
             height={3}
           />
         </View>
 
-        {mode === 'learn' && currentNote ? (
-          <View style={styles.learnBar}>
-            <View style={styles.learnPrompt}>
-              <Text style={styles.learnPromptLabel}>PLAY</Text>
-              <Text style={styles.learnPromptNote}>{midiToNoteName(currentNote.midi)}</Text>
-              <Text style={styles.learnPromptSub}>
-                {stringLabel(currentNote.string)} string · fret {slideLabel(currentNote)}
-              </Text>
-              {wrongMidi !== null ? (
-                <Text style={styles.learnWrong}>heard {midiToNoteName(wrongMidi)}</Text>
-              ) : null}
-            </View>
-            <View style={styles.learnActions}>
-              <Pressable
-                onPress={onHear}
-                style={({ pressed }) => [styles.smallButton, pressed && styles.pressed]}
-              >
-                <AppIcon name="volume" size={13} color={colors.teal} />
-                <Text style={styles.smallButtonText}>Hear</Text>
-              </Pressable>
-              <Pressable
-                onPress={onSkip}
-                style={({ pressed }) => [styles.smallButton, pressed && styles.pressed]}
-              >
-                <AppIcon name="chevronRight" size={13} color={colors.muted} />
-                <Text style={[styles.smallButtonText, { color: colors.muted }]}>Skip</Text>
-              </Pressable>
-            </View>
+        <View style={styles.followLiveStats}>
+          <View style={styles.followLiveStat}>
+            <Text style={styles.followLiveLabel}>ACCURACY</Text>
+            <Text style={[styles.followLiveValue, { color: scoreColor(accuracy) }]}>
+              {Math.round(accuracy)}%
+            </Text>
+            <Text style={styles.followLiveSub}>
+              {live.hits} of {total} notes
+            </Text>
           </View>
-        ) : (
-          <View style={styles.performBar}>
-            <View style={styles.performHeard}>
-              <AppIcon name="mic" size={13} color={micStatus === 'on' ? colors.teal : colors.faint} />
-              <Text style={styles.performHeardLabel}>HEARD</Text>
-              <Text style={[styles.performHeardNote, wrongMidi ? { color: colors.rose } : null]}>
-                {detected ? midiToNoteName(detected.midi) : '—'}
-              </Text>
-            </View>
-            <View style={styles.performMeter}>
-              {Array.from({ length: 12 }).map((_, index) => (
-                <View
-                  key={index}
-                  style={[
-                    styles.performMeterBar,
-                    index / 12 < level && {
-                      backgroundColor: index > 9 ? colors.rose : colors.teal,
-                    },
-                  ]}
-                />
-              ))}
-            </View>
+          <View style={styles.followLiveDivider} />
+          <View style={styles.followLiveStat}>
+            <Text style={styles.followLiveLabel}>SPEED</Text>
+            <Text style={[styles.followLiveValue, { color: colors.teal }]}>
+              {live.averageBpm !== null ? `${Math.round(live.averageBpm)} BPM` : '—'}
+            </Text>
+            <Text style={styles.followLiveSub}>{speedSub}</Text>
           </View>
-        )}
-
-        <View style={styles.laneHeader}>
-          {lanes.map((string) => (
-            <View key={string} style={styles.laneHeaderCell}>
-              <Text style={[styles.laneHeaderText, { color: `${LANE_COLORS[string] ?? colors.gold}cc` }]}>
-                {STRING_LABELS[string] ?? string}
-              </Text>
-            </View>
-          ))}
         </View>
 
-        <View style={styles.track} onLayout={onTrackLayout}>
-          <View style={styles.lanes} pointerEvents="none">
-            {lanes.map((string, index) => (
-              <View
-                key={string}
+        <Card style={styles.followPrompt} accent={currentNote ? colors.gold : colors.teal}>
+          <View style={styles.followPromptRow}>
+            <View style={styles.followPromptCopy}>
+              <Text style={styles.followPromptLabel}>
+                {currentNote ? 'PLAY THIS NOTE' : 'ALL NOTES ACCOUNTED FOR'}
+              </Text>
+              <Text style={styles.followPromptNote}>
+                {currentNote ? midiToNoteName(currentNote.midi) : 'Done'}
+              </Text>
+              <Text style={styles.followPromptSub}>
+                {currentNote
+                  ? `${stringLabel(currentNote.string)} string · fret ${slideLabel(currentNote)} · bar ${currentBarNumber}, beat ${currentBeatNumber}`
+                  : 'Saving your take…'}
+              </Text>
+              {currentNote?.technique ? (
+                <Text style={styles.followPromptTechnique}>
+                  {currentNote.technique.toUpperCase()}
+                </Text>
+              ) : null}
+            </View>
+            <View
+              style={[
+                styles.followHeardBox,
+                { borderColor: feedback ? `${feedbackColor}88` : colors.border },
+              ]}
+            >
+              <Text style={styles.followHeardLabel}>
+                {feedback
+                  ? feedback.kind === 'hit'
+                    ? 'MATCHED'
+                    : 'WRONG PITCH'
+                  : 'HEARD'}
+              </Text>
+              <Text
                 style={[
-                  styles.lane,
+                  styles.followHeardNote,
                   {
-                    backgroundColor:
-                      index % 2 === 0 ? 'rgba(255,255,255,0.018)' : 'rgba(0,0,0,0.12)',
+                    color: feedback
+                      ? feedbackColor
+                      : detected
+                        ? colors.teal
+                        : colors.faint,
+                  },
+                ]}
+              >
+                {feedback
+                  ? midiToNoteName(feedback.heardMidi)
+                  : detected
+                    ? midiToNoteName(detected.midi)
+                    : '—'}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.followFeedbackRow}>
+            <AppIcon
+              name={feedback ? (feedback.kind === 'hit' ? 'check-circle' : 'alert-triangle') : 'mic'}
+              size={12}
+              color={feedbackColor}
+            />
+            <Text style={[styles.followFeedbackText, { color: feedbackColor }]}>
+              {feedback
+                ? feedback.kind === 'hit'
+                  ? `Matched ${midiToNoteName(feedback.heardMidi)}${
+                      feedback.skipped > 0 ? ` · skipped ${feedback.skipped} note${feedback.skipped === 1 ? '' : 's'}` : ''
+                    }${feedback.localBpm !== undefined ? ` · ${Math.round(feedback.localBpm)} BPM` : ''}`
+                  : `Heard ${midiToNoteName(feedback.heardMidi)} · expected ${midiToNoteName(feedback.expectedMidi)} — staying on this note`
+                : currentNote
+                  ? `Waiting on ${midiToNoteName(currentNote.midi)} — silence and pauses do nothing`
+                  : 'Finishing take'}
+            </Text>
+          </View>
+        </Card>
+
+        <View style={styles.followActions}>
+          <Pressable
+            onPress={onHear}
+            disabled={!currentNote}
+            style={({ pressed }) => [
+              styles.followAction,
+              !currentNote && styles.followActionDisabled,
+              pressed && styles.pressed,
+            ]}
+            accessibilityLabel="Hear the current note"
+            accessibilityRole="button"
+          >
+            <AppIcon name="volume" size={14} color={colors.teal} />
+            <Text style={[styles.followActionText, { color: colors.teal }]}>Hear</Text>
+          </Pressable>
+          <Pressable
+            onPress={onSkip}
+            disabled={!currentNote}
+            style={({ pressed }) => [
+              styles.followAction,
+              !currentNote && styles.followActionDisabled,
+              pressed && styles.pressed,
+            ]}
+            accessibilityLabel="Skip current note"
+            accessibilityRole="button"
+          >
+            <AppIcon name="chevronRight" size={14} color={colors.muted} />
+            <Text style={styles.followActionText}>Skip</Text>
+          </Pressable>
+          <Pressable
+            onPress={onRestartBar}
+            disabled={cursor === 0 || !currentNote}
+            style={({ pressed }) => [
+              styles.followAction,
+              (cursor === 0 || !currentNote) && styles.followActionDisabled,
+              pressed && styles.pressed,
+            ]}
+            accessibilityLabel="Restart current bar"
+            accessibilityRole="button"
+          >
+            <AppIcon name="rotate-ccw" size={14} color={colors.gold} />
+            <Text style={[styles.followActionText, { color: colors.gold }]}>Restart bar</Text>
+          </Pressable>
+          <Pressable
+            onPress={onFinish}
+            style={({ pressed }) => [
+              styles.followAction,
+              styles.followActionFinish,
+              pressed && styles.pressed,
+            ]}
+            accessibilityLabel="Finish and review take"
+            accessibilityRole="button"
+          >
+            <AppIcon name="check-circle" size={14} color={colors.gold2} />
+            <Text style={[styles.followActionText, { color: colors.gold2 }]}>Finish</Text>
+          </Pressable>
+        </View>
+
+        {!micOn ? (
+          <View style={styles.followMicWarning}>
+            <AppIcon name="mic-off" size={12} color={colors.rose} />
+            <Text style={styles.followMicWarningText}>
+              {micError ?? 'Microphone is not running. Your take is still open.'}
+            </Text>
+          </View>
+        ) : null}
+
+        <View style={styles.followTabHeaderRow}>
+          <Text style={styles.followTabTitle}>TAB</Text>
+          <Text style={styles.followTabNote}>
+            {currentBarNumber ? `Bar ${currentBarNumber} · waits for you` : 'Finishing'}
+          </Text>
+          <View style={styles.followMicMeter}>
+            {Array.from({ length: 8 }).map((_, index) => (
+              <View
+                key={index}
+                style={[
+                  styles.followMicMeterBar,
+                  micOn && index / 8 < level && {
+                    backgroundColor: index > 6 ? colors.rose : colors.teal,
                   },
                 ]}
               />
             ))}
           </View>
-
-          <LinearGradient
-            pointerEvents="none"
-            colors={['rgba(5,7,10,0.96)', 'rgba(5,7,10,0)']}
-            style={styles.trackFadeTop}
-          />
-
-          {laneWidth > 0 &&
-            chart.notes.map((note, index) => {
-              if (hitFlash?.index === index) return null;
-              if (engine.results[index]) return null;
-              if (note.startBeat < currentBeat - 0.7) return null;
-              if (note.startBeat > currentBeat + FALL_BEATS + 0.4) return null;
-              const lane = lanes.indexOf(note.string);
-              if (lane < 0) return null;
-              const y = hitLine - tileHeight - (note.startBeat - currentBeat) * beatPx;
-              if (y < -tileHeight || y > trackHeight + 20) return null;
-              const color = LANE_COLORS[note.string] ?? colors.gold;
-              const isCurrent = mode === 'learn' && index === learnIndex;
-              return (
-                <View
-                  key={`${index}-${note.startBeat}`}
-                  style={[
-                    styles.tile,
-                    {
-                      left: lane * laneWidth + 5,
-                      width: Math.max(20, laneWidth - 10),
-                      top: y,
-                      height: tileHeight,
-                      borderColor: isCurrent ? colors.white : `${color}dd`,
-                      backgroundColor: isCurrent ? `${color}66` : `${color}38`,
-                    },
-                  ]}
-                >
-                  <Text
-                    numberOfLines={1}
-                    adjustsFontSizeToFit
-                    minimumFontScale={0.55}
-                    style={[styles.tileFret, { color: isCurrent ? colors.white : color }]}
-                  >
-                    {slideLabel(note)}
-                  </Text>
-                  <Text style={styles.tileNote}>{midiToNoteName(note.midi)}</Text>
-                  {note.technique === 'slide' ? (
-                    <Text style={styles.tileTechnique}>SLIDE</Text>
-                  ) : note.technique === 'legato' ? (
-                    <Text style={styles.tileTechnique}>LEGATO</Text>
-                  ) : null}
-                </View>
-              );
-            })}
-
-          {laneWidth > 0 && hitFlash && flashNote && flashLane >= 0 ? (
-            <Animated.View
-              key={`hit-${hitFlash.key}`}
-              pointerEvents="none"
-              style={[
-                styles.tile,
-                styles.tileHit,
-                {
-                  left: flashLane * laneWidth + 5,
-                  width: Math.max(20, laneWidth - 10),
-                  top: hitLine - tileHeight,
-                  height: tileHeight,
-                  opacity: hitOpacity,
-                  transform: [{ scale: hitScale }],
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                adjustsFontSizeToFit
-                minimumFontScale={0.55}
-                style={[styles.tileFret, styles.tileHitFret]}
-              >
-                {slideLabel(flashNote)}
-              </Text>
-              <Text style={styles.tileHitNote}>{midiToNoteName(flashNote.midi)}</Text>
-              {flashNote.technique === 'slide' ? (
-                <Text style={styles.tileHitTechnique}>SLIDE</Text>
-              ) : flashNote.technique === 'legato' ? (
-                <Text style={styles.tileHitTechnique}>LEGATO</Text>
-              ) : null}
-            </Animated.View>
-          ) : null}
-
-          <View style={[styles.hitLine, { top: hitLine }]} pointerEvents="none">
-            <View style={styles.hitLineGlow} />
-            {lanes.map((string) => (
-              <View key={string} style={styles.hitMarkerWrap}>
-                <View
-                  style={[
-                    styles.hitMarker,
-                    {
-                      borderColor: `${LANE_COLORS[string] ?? colors.gold}aa`,
-                      backgroundColor: `${LANE_COLORS[string] ?? colors.gold}18`,
-                    },
-                  ]}
-                />
-              </View>
-            ))}
-          </View>
-
-          <LinearGradient
-            pointerEvents="none"
-            colors={['rgba(5,7,10,0)', 'rgba(5,7,10,0.9)']}
-            style={styles.trackFadeBottom}
-          />
-
-          {judgement ? (
-            <Text
-              key={judgement.key}
-              style={[
-                styles.judgement,
-                { top: hitLine - 58, color: GRADE_COLOR[judgement.grade] },
-              ]}
-            >
-              {GRADE_LABEL[judgement.grade]}
-              {judgement.timingMs !== undefined && judgement.grade !== 'wrong'
-                ? `  ${formatTimingMs(judgement.timingMs)}`
-                : ''}
-            </Text>
-          ) : null}
-
-          {phase === 'countin' ? (
-            <View style={styles.countOverlay} pointerEvents="none">
-              <Text style={styles.countNumber}>{remainingCountIn}</Text>
-              <Text style={styles.countLabel}>GET READY</Text>
-              <Text style={styles.countHint}>First note lands on beat one</Text>
-            </View>
-          ) : null}
-
-          {micStatus !== 'on' && phase === 'playing' ? (
-            <View style={styles.micWarning} pointerEvents="none">
-              <AppIcon name="mic-off" size={12} color={colors.rose} />
-              <Text style={styles.micWarningText}>
-                {micError ?? 'Microphone is not running'}
-              </Text>
-            </View>
-          ) : null}
         </View>
+
+        <FollowTabStrip chart={chart} run={run} cursor={cursor} />
 
         <View style={styles.gameFooter}>
           <Text style={styles.gameFooterText}>
-            {mode === 'perform'
-              ? `Input calibration ${calibration} ms · pitch 65% / timing 35%`
-              : `Late, wrong, and missed notes are tracked · ${tempo} BPM`}
+            No timer · pauses ignored · wrong pitches keep the same note
           </Text>
           <View style={styles.gameFooterDot} />
-          <Text style={styles.gameFooterText}>
-            {mode === 'learn' ? `${hits}/${total} matched` : `${hits} clean`}
-          </Text>
+          <Text style={styles.gameFooterText}>cal {calibration} ms</Text>
         </View>
       </View>
     </View>
@@ -2900,79 +2715,183 @@ function GameView({
 function ResultsView({
   chart,
   summary,
+  run,
   saved,
-  mode,
-  tempo,
-  noteResults,
   onBack,
   onReplay,
   onReview,
 }: {
   chart: RiffChart;
-  summary: RiffSummary;
+  summary: RiffFollowSummary;
+  run: RiffFollowRun;
   saved: SavedTake | null;
-  mode: RiffMode;
-  tempo: number;
-  noteResults: Array<RiffNoteResult | undefined>;
   onBack: () => void;
   onReplay: () => void;
   onReview: () => void;
 }) {
-  const score = Math.round(summary.score);
-  const color = scoreColor(score);
-  const problems = noteResults
-    .map((result, index) => ({ result, index }))
-    .filter((entry): entry is { result: RiffNoteResult; index: number } => Boolean(entry.result))
-    .filter((entry) => entry.result.grade !== 'perfect' || !entry.result.pitchCorrect)
-    .slice(0, 8);
-  const perfect = noteResults.filter((result) => result?.grade === 'perfect').length;
-  const good = noteResults.filter((result) => result?.grade === 'good').length;
-  const late = noteResults.filter((result) => result?.grade === 'late').length;
-  const wrong = noteResults.filter((result) => result?.grade === 'wrong').length;
-  const missed = noteResults.filter((result) => result?.grade === 'miss').length;
+  const accuracy = Math.round(summary.pitchAccuracy);
+  const accuracyTint = scoreColor(summary.pitchAccuracy);
+  const speedPercent = summary.speedPercent;
+  const wrongAttempts: RiffFollowWrongAttempt[] =
+    saved?.take.wrongAttempts ?? run.wrongAttempts;
+  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const resultFor = (index: number): RiffNoteResult | undefined =>
+    run.results[index] ?? saved?.take.noteResults[index];
+
+  const wrongByNote = new Map<number, RiffFollowWrongAttempt[]>();
+  for (const attempt of wrongAttempts) {
+    const list = wrongByNote.get(attempt.expectedIndex) ?? [];
+    list.push(attempt);
+    wrongByNote.set(attempt.expectedIndex, list);
+  }
+
+  const problems: Array<{
+    index: number;
+    note: RiffNote;
+    result: RiffNoteResult | undefined;
+    attempts: RiffFollowWrongAttempt[];
+    hesitationMs: number;
+  }> = [];
+  chart.notes.forEach((note, index) => {
+    const noteResult = resultFor(index);
+    const attempts = wrongByNote.get(index) ?? [];
+    const hesitationMs = noteResult?.hesitationMs ?? 0;
+    if (noteResult?.grade !== 'hit' || attempts.length > 0 || hesitationMs > 0) {
+      problems.push({ index, note, result: noteResult, attempts, hesitationMs });
+    }
+  });
+
+  const notesByBar = new Map<
+    number,
+    Array<{ note: RiffNote; index: number; result: RiffNoteResult | undefined }>
+  >();
+  chart.notes.forEach((note, index) => {
+    const bar = Math.floor(note.startBeat / beatsPerBar);
+    const list = notesByBar.get(bar) ?? [];
+    list.push({ note, index, result: resultFor(index) });
+    notesByBar.set(bar, list);
+  });
 
   return (
     <Screen bottomPadding={36}>
       <TopBar
-        title="Run complete"
-        subtitle={`${chart.title} · ${tempo} BPM`}
+        title="Follow complete"
+        subtitle={`${chart.title} · ${chart.tempo} BPM reference`}
         onBack={onBack}
         right={
           <Pill
-            label={mode === 'perform' ? 'PERFORM' : 'LEARN'}
-            color={mode === 'perform' ? colors.gold : colors.teal}
-            background={mode === 'perform' ? colors.goldSoft : colors.tealSoft}
-            border={mode === 'perform' ? colors.goldBorder : colors.tealBorder}
+            label="FOLLOW"
+            color={colors.gold}
+            background={colors.goldSoft}
+            border={colors.goldBorder}
           />
         }
       />
 
-      <Card style={styles.resultHero} accent={color}>
-        <ProgressRing progress={score / 100} size={156} strokeWidth={8} color={color}>
-          <Text style={[styles.resultScore, { color }]}>{score}</Text>
-          <Text style={styles.resultScoreLabel}>SCORE</Text>
-        </ProgressRing>
-        <Text style={styles.resultTitle}>{scoreLabel(score)}</Text>
+      <Card style={styles.resultHero} accent={accuracyTint}>
+        <View style={styles.followResultRings}>
+          <View style={styles.followResultRingBlock}>
+            <ProgressRing
+              progress={summary.pitchAccuracy / 100}
+              size={126}
+              strokeWidth={7}
+              color={accuracyTint}
+            >
+              <Text style={[styles.followRingValue, { color: accuracyTint }]}>
+                {accuracy}%
+              </Text>
+              <Text style={styles.followRingLabel}>ACCURACY</Text>
+            </ProgressRing>
+            <Text style={styles.followRingCaption}>
+              {summary.notesHit} of {summary.notesTotal} notes matched
+            </Text>
+          </View>
+          <View style={styles.followResultRingBlock}>
+            {summary.averageBpm !== null ? (
+              <ProgressRing
+                progress={Math.min(1, (speedPercent ?? 0) / 100)}
+                size={126}
+                strokeWidth={7}
+                color={colors.teal}
+              >
+                <Text style={[styles.followRingValue, { color: colors.teal }]}>
+                  {Math.round(summary.averageBpm)}
+                </Text>
+                <Text style={styles.followRingLabel}>AVG BPM</Text>
+              </ProgressRing>
+            ) : (
+              <View style={styles.followRingEmpty}>
+                <Text style={[styles.followRingValue, { color: colors.faint }]}>—</Text>
+                <Text style={styles.followRingLabel}>AVG BPM</Text>
+              </View>
+            )}
+            <Text style={styles.followRingCaption}>
+              {summary.averageBpm !== null
+                ? `${Math.round(speedPercent ?? 0)}% of ${chart.tempo} BPM reference`
+                : 'Play two notes to measure pace'}
+            </Text>
+          </View>
+        </View>
+        <Text style={styles.resultTitle}>
+          {accuracyLabel(summary.pitchAccuracy, speedPercent)}
+        </Text>
         <Text style={styles.resultSub}>
-          {summary.notesHit} of {summary.notesTotal} pitches matched · best streak {summary.streak}
+          Accuracy and speed are reported separately — slow clean playing still counts.
         </Text>
         <View style={styles.resultChips}>
-          <Pill label={`${perfect} PERFECT`} color={colors.gold2} background={colors.goldSoft} border={colors.goldBorder} />
-          <Pill label={`${good} GOOD`} color={colors.teal} background={colors.tealSoft} border={colors.tealBorder} />
-          <Pill label={`${late} LATE`} color={colors.gold} background={colors.goldSoft} border={colors.goldBorder} />
-          <Pill label={`${wrong} WRONG`} color={colors.rose} background={colors.roseSoft} border={colors.roseBorder} />
-          <Pill label={`${missed} MISSED`} color={colors.rose} background={colors.roseSoft} border={colors.roseBorder} />
+          <Pill
+            label={`${summary.notesHit} MATCHED`}
+            color={colors.teal}
+            background={colors.tealSoft}
+            border={colors.tealBorder}
+          />
+          {summary.skipped > 0 ? (
+            <Pill
+              label={`${summary.skipped} SKIPPED`}
+              color={colors.gold}
+              background={colors.goldSoft}
+              border={colors.goldBorder}
+            />
+          ) : null}
+          {summary.missed > 0 ? (
+            <Pill
+              label={`${summary.missed} MISSED`}
+              color={colors.rose}
+              background={colors.roseSoft}
+              border={colors.roseBorder}
+            />
+          ) : null}
+          {summary.wrongAttempts > 0 ? (
+            <Pill
+              label={`${summary.wrongAttempts} WRONG PITCH${summary.wrongAttempts === 1 ? '' : 'ES'}`}
+              color={colors.rose}
+              background={colors.roseSoft}
+              border={colors.roseBorder}
+            />
+          ) : null}
+          {summary.hesitationCount > 0 ? (
+            <Pill
+              label={`${summary.hesitationCount} SLOW SPOT${summary.hesitationCount === 1 ? '' : 'S'}`}
+              color={colors.gold}
+              background={colors.goldSoft}
+              border={colors.goldBorder}
+            />
+          ) : null}
         </View>
       </Card>
 
       <View style={styles.resultStats}>
-        <ResultStat label="PITCH" value={`${Math.round(summary.pitchAccuracy)}%`} color={colors.teal} />
         <ResultStat
-          label="TIMING"
-          value={`${Math.round(summary.timingAccuracy)}%`}
-          color={colors.gold}
+          label="NOTES"
+          value={`${summary.notesHit}/${summary.notesTotal}`}
+          color={colors.teal}
         />
-        <ResultStat label="STREAK" value={`${summary.streak}`} color={colors.violet} />
+        <ResultStat
+          label="WRONG TRIES"
+          value={`${summary.wrongAttempts}`}
+          color={summary.wrongAttempts > 0 ? colors.rose : colors.faint}
+        />
+        <ResultStat label="CLEAN STREAK" value={`${summary.streak}`} color={colors.violet} />
       </View>
 
       <Card style={styles.xpCard}>
@@ -3002,54 +2921,182 @@ function ResultsView({
         </View>
         <View style={styles.xpMetaRow}>
           <Text style={styles.xpMeta}>
-            Calibration {saved?.take.calibrationMs ?? 80} ms · {tempo} BPM
+            Calibration {saved?.take.calibrationMs ?? 80} ms · {chart.tempo} BPM ref
           </Text>
           <Text style={styles.xpMeta}>
-            {Math.round((saved?.take.durationMs ?? 0) / 1000)}s take
+            {Math.round(summary.durationMs / 1000)}s take
           </Text>
         </View>
       </Card>
 
       {problems.length ? (
         <>
-          <SectionHeader title="What to clean up" note={`${problems.length} shown`} />
+          <SectionHeader title="Where to focus" note={`${problems.length} notes`} />
           <Card style={styles.card}>
-            {problems.map((entry, index) => {
-              const result = entry.result;
-              const note = chart.notes[entry.index];
+            {problems.slice(0, 12).map((entry, index, shown) => {
+              const noteResult = entry.result;
+              const grade = noteResult?.grade ?? 'missed';
+              const gradeColor = followGradeColor(grade);
+              const heardNames = [...new Set(entry.attempts.map((attempt) => midiToNoteName(attempt.heardMidi)))];
+              const heardText = heardNames.length
+                ? `heard ${heardNames.join(', ')}`
+                : grade === 'skipped'
+                  ? 'skipped'
+                  : 'not played';
+              const bar = Math.floor(entry.note.startBeat / beatsPerBar) + 1;
               return (
                 <View
                   key={entry.index}
-                  style={[styles.problemRow, index === problems.length - 1 && styles.takeRowLast]}
+                  style={[
+                    styles.problemRow,
+                    index === shown.length - 1 && styles.takeRowLast,
+                  ]}
                 >
                   <View style={styles.problemNote}>
-                    <Text style={styles.problemNoteName}>{midiToNoteName(result.expectedMidi)}</Text>
-                    <Text style={styles.problemNoteMeta}>
-                      {stringLabel(note.string)} · fret {slideLabel(note)}
+                    <Text style={styles.problemNoteName}>
+                      {midiToNoteName(entry.note.midi)}
                     </Text>
+                    <Text style={styles.problemNoteMeta}>
+                      Bar {bar} · {stringLabel(entry.note.string)} fret {slideLabel(entry.note)} · {heardText}
+                    </Text>
+                    {entry.hesitationMs > 0 ? (
+                      <Text style={styles.followProblemSlow}>
+                        +{Math.round(entry.hesitationMs)} ms slower than recent pace
+                      </Text>
+                    ) : null}
                   </View>
-                  <Text style={styles.problemHeard}>
-                    {result.detectedMidi !== undefined
-                      ? `heard ${midiToNoteName(result.detectedMidi)}`
-                      : 'not heard'}
-                  </Text>
-                  <Pill
-                    label={GRADE_LABEL[result.grade]}
-                    color={GRADE_COLOR[result.grade]}
-                    background={`${GRADE_COLOR[result.grade]}18`}
-                    border={`${GRADE_COLOR[result.grade]}44`}
-                  />
+                  <View style={styles.followProblemPills}>
+                    {grade !== 'hit' ? (
+                      <Pill
+                        label={followGradeLabel(grade)}
+                        color={gradeColor}
+                        background={`${gradeColor}18`}
+                        border={`${gradeColor}44`}
+                      />
+                    ) : null}
+                    {entry.attempts.length > 0 ? (
+                      <Pill
+                        label={
+                          grade === 'hit'
+                            ? `HIT AFTER ${entry.attempts.length} WRONG`
+                            : `${entry.attempts.length} WRONG`
+                        }
+                        color={colors.rose}
+                        background={colors.roseSoft}
+                        border={colors.roseBorder}
+                      />
+                    ) : null}
+                  </View>
                 </View>
               );
             })}
+            {problems.length > 12 ? (
+              <Text style={styles.followMoreNote}>
+                Showing 12 of {problems.length} notes to revisit.
+              </Text>
+            ) : null}
           </Card>
         </>
       ) : (
         <View style={styles.cleanCard}>
           <AppIcon name="sparkles" size={18} color={colors.teal} />
-          <Text style={styles.cleanText}>No misses. Every note landed. Run it again faster.</Text>
+          <Text style={styles.cleanText}>
+            Every note matched on the first try. Play it again at a steadier or quicker pace.
+          </Text>
         </View>
       )}
+
+      <SectionHeader title="Bar-by-bar tab review" note={`${chart.notes.length} notes`} />
+      <Card style={styles.card}>
+        <View style={styles.reviewLegend}>
+          {[
+            { label: 'Matched', color: colors.teal },
+            { label: 'Skipped', color: colors.gold },
+            { label: 'Missed', color: colors.rose },
+          ].map((item) => (
+            <View key={item.label} style={styles.reviewLegendItem}>
+              <View style={[styles.reviewLegendDot, { backgroundColor: item.color }]} />
+              <Text style={styles.reviewLegendText}>{item.label}</Text>
+            </View>
+          ))}
+        </View>
+        {summary.bars
+          .filter((bar) => bar.notesTotal > 0)
+          .map((bar, barIndex, bars) => {
+            const barNotes = notesByBar.get(bar.bar - 1) ?? [];
+            const barSlow =
+              bar.averageBpm !== null &&
+              summary.averageBpm !== null &&
+              bar.averageBpm < summary.averageBpm * 0.8;
+            const barColor = bar.accuracy >= 85 ? colors.teal : bar.accuracy >= 50 ? colors.gold : colors.rose;
+            return (
+              <View
+                key={bar.bar}
+                style={[
+                  styles.reviewBarRow,
+                  barIndex === bars.length - 1 && styles.takeRowLast,
+                ]}
+              >
+                <View style={styles.reviewBarHead}>
+                  <Text style={styles.reviewBarTitle}>Bar {bar.bar}</Text>
+                  <Text
+                    style={[
+                      styles.reviewBarBpm,
+                      { color: barSlow ? colors.gold : colors.teal },
+                    ]}
+                  >
+                    {bar.averageBpm !== null
+                      ? `${Math.round(bar.averageBpm)} BPM`
+                      : '— BPM'}
+                  </Text>
+                  <Text style={[styles.reviewBarMeta, { color: barColor }]}>
+                    {bar.hits}/{bar.notesTotal} matched
+                  </Text>
+                  {bar.hesitationCount > 0 ? (
+                    <Text style={styles.reviewBarSlow}>
+                      {bar.hesitationCount} slow spot{bar.hesitationCount === 1 ? '' : 's'}
+                    </Text>
+                  ) : null}
+                  {bar.wrongAttempts > 0 ? (
+                    <Text style={styles.reviewBarWrong}>
+                      {bar.wrongAttempts} wrong pitch{bar.wrongAttempts === 1 ? '' : 'es'}
+                    </Text>
+                  ) : null}
+                </View>
+                <View style={styles.reviewCells}>
+                  {barNotes.map((entry) => {
+                    const grade = entry.result?.grade ?? 'missed';
+                    const cellColor = followGradeColor(grade);
+                    const hasWrong = (wrongByNote.get(entry.index)?.length ?? 0) > 0;
+                    return (
+                      <View
+                        key={entry.index}
+                        style={[
+                          styles.reviewCell,
+                          {
+                            borderColor: hasWrong ? colors.rose : `${cellColor}66`,
+                            backgroundColor: `${cellColor}1c`,
+                          },
+                        ]}
+                        accessibilityLabel={`${stringLabel(entry.note.string)} fret ${slideLabel(entry.note)}, ${followGradeLabel(grade)}`}
+                      >
+                        <Text style={[styles.reviewCellString, { color: cellColor }]}>
+                          {stringLabel(entry.note.string)}
+                        </Text>
+                        <Text style={styles.reviewCellFret}>{slideLabel(entry.note)}</Text>
+                        {hasWrong ? <View style={styles.reviewWrongDot} /> : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            );
+          })}
+        <Text style={styles.followReviewNote}>
+          Each cell is a tab note: string letter on top, fret below. Tap Play again to retry the
+          same chart. Slow bars are highlighted in gold.
+        </Text>
+      </Card>
 
       <View style={styles.resultActions}>
         <GoldButton label="Play again" icon="rotate-ccw" onPress={onReplay} style={{ flex: 1 }} />
@@ -4595,6 +4642,434 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 20,
   },
+
+  followTab: {
+    marginTop: 8,
+    padding: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: 'rgba(6,9,14,0.72)',
+  },
+  followTabHeadRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
+  followTabLabelCell: {
+    width: 20,
+    alignItems: 'center',
+  },
+  followTabBarHead: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  followTabBarText: {
+    fontFamily: fonts.semibold,
+    fontSize: 6.5,
+    letterSpacing: 1.2,
+    color: colors.faint,
+  },
+  followTabStringRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 4,
+  },
+  followTabStringLabel: {
+    fontFamily: fonts.semibold,
+    fontSize: 9,
+  },
+  followTabBarCells: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: 3,
+    marginLeft: 2,
+  },
+  followTabCell: {
+    flex: 1,
+    height: 34,
+    borderRadius: 7,
+    borderWidth: 1,
+    borderColor: 'transparent',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(255,255,255,0.025)',
+  },
+  followTabCellCurrent: {
+    borderColor: colors.gold2,
+    backgroundColor: colors.goldSoft,
+  },
+  followTabFret: {
+    fontFamily: fonts.semibold,
+    fontSize: 11,
+    color: colors.muted,
+  },
+  followTabFretCurrent: {
+    color: colors.gold2,
+  },
+  followTabDot: {
+    width: 3,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: colors.gold2,
+    marginTop: 1,
+  },
+  followLiveStats: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: 'rgba(255,255,255,0.025)',
+  },
+  followLiveStat: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  followLiveDivider: {
+    width: 1,
+    height: 30,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  followLiveLabel: {
+    fontFamily: fonts.semibold,
+    fontSize: 6.5,
+    letterSpacing: 1.2,
+    color: colors.faint,
+  },
+  followLiveValue: {
+    fontFamily: fonts.displayBold,
+    fontSize: 20,
+    letterSpacing: -0.5,
+    marginTop: 1,
+  },
+  followLiveSub: {
+    fontFamily: fonts.regular,
+    fontSize: 7.5,
+    color: colors.faint,
+    marginTop: 1,
+  },
+  followPrompt: {
+    padding: 12,
+    marginTop: 10,
+  },
+  followPromptRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  followPromptCopy: {
+    flex: 1,
+    minWidth: 0,
+  },
+  followPromptLabel: {
+    fontFamily: fonts.semibold,
+    fontSize: 6.5,
+    letterSpacing: 1.4,
+    color: colors.gold,
+  },
+  followPromptNote: {
+    fontFamily: fonts.displayBold,
+    fontSize: 36,
+    lineHeight: 40,
+    letterSpacing: -1,
+    color: colors.text,
+    marginTop: 1,
+  },
+  followPromptSub: {
+    fontFamily: fonts.regular,
+    fontSize: 9,
+    color: colors.muted,
+    marginTop: 1,
+  },
+  followPromptTechnique: {
+    fontFamily: fonts.semibold,
+    fontSize: 7,
+    letterSpacing: 1.3,
+    color: colors.gold,
+    marginTop: 3,
+  },
+  followHeardBox: {
+    minWidth: 78,
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+    backgroundColor: 'rgba(255,255,255,0.025)',
+  },
+  followHeardLabel: {
+    fontFamily: fonts.semibold,
+    fontSize: 6,
+    letterSpacing: 1.1,
+    color: colors.faint,
+    textAlign: 'center',
+  },
+  followHeardNote: {
+    fontFamily: fonts.displayBold,
+    fontSize: 22,
+    lineHeight: 24,
+    marginTop: 2,
+  },
+  followFeedbackRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 9,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.07)',
+  },
+  followFeedbackText: {
+    flex: 1,
+    fontFamily: fonts.medium,
+    fontSize: 8.5,
+    lineHeight: 12.5,
+    color: colors.muted,
+  },
+  followActions: {
+    flexDirection: 'row',
+    gap: 6,
+    marginTop: 10,
+  },
+  followAction: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    height: 38,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    backgroundColor: 'rgba(255,255,255,0.035)',
+    paddingHorizontal: 4,
+  },
+  followActionDisabled: {
+    opacity: 0.35,
+  },
+  followActionFinish: {
+    borderColor: colors.goldBorder,
+    backgroundColor: colors.goldSoft,
+  },
+  followActionText: {
+    fontFamily: fonts.semibold,
+    fontSize: 8.5,
+    color: colors.muted,
+  },
+  followMicWarning: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 8,
+    padding: 8,
+    borderRadius: 9,
+    backgroundColor: 'rgba(60,12,22,0.92)',
+    borderWidth: 1,
+    borderColor: colors.roseBorder,
+  },
+  followMicWarningText: {
+    flex: 1,
+    fontFamily: fonts.regular,
+    fontSize: 8.5,
+    color: colors.rose,
+  },
+  followTabHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 12,
+    paddingHorizontal: 2,
+  },
+  followTabTitle: {
+    fontFamily: fonts.semibold,
+    fontSize: 7,
+    letterSpacing: 1.4,
+    color: colors.faint,
+  },
+  followTabNote: {
+    flex: 1,
+    fontFamily: fonts.regular,
+    fontSize: 8,
+    color: colors.muted,
+  },
+  followMicMeter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  followMicMeterBar: {
+    width: 4,
+    height: 6,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255,255,255,0.09)',
+  },
+  followResultRings: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 16,
+    width: '100%',
+  },
+  followResultRingBlock: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  followRingValue: {
+    fontFamily: fonts.displayBold,
+    fontSize: 30,
+    letterSpacing: -0.8,
+  },
+  followRingLabel: {
+    fontFamily: fonts.semibold,
+    fontSize: 6.5,
+    letterSpacing: 1.2,
+    color: colors.faint,
+    marginTop: 1,
+  },
+  followRingCaption: {
+    fontFamily: fonts.regular,
+    fontSize: 8,
+    lineHeight: 11.5,
+    color: colors.muted,
+    textAlign: 'center',
+    marginTop: 7,
+    minHeight: 24,
+  },
+  followRingEmpty: {
+    width: 126,
+    height: 126,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 63,
+    borderWidth: 7,
+    borderColor: 'rgba(255,255,255,0.07)',
+  },
+  followProblemSlow: {
+    fontFamily: fonts.medium,
+    fontSize: 7.5,
+    color: colors.gold,
+    marginTop: 2,
+  },
+  followProblemPills: {
+    alignItems: 'flex-end',
+    gap: 4,
+  },
+  followMoreNote: {
+    fontFamily: fonts.regular,
+    fontSize: 8,
+    color: colors.faint,
+    marginTop: 10,
+    textAlign: 'center',
+  },
+  reviewLegend: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+    marginBottom: 10,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.07)',
+  },
+  reviewLegendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  reviewLegendDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  reviewLegendText: {
+    fontFamily: fonts.medium,
+    fontSize: 7.5,
+    color: colors.muted,
+  },
+  reviewBarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.07)',
+  },
+  reviewBarHead: {
+    width: 84,
+  },
+  reviewBarTitle: {
+    fontFamily: fonts.semibold,
+    fontSize: 9.5,
+    color: colors.text,
+  },
+  reviewBarBpm: {
+    fontFamily: fonts.displayBold,
+    fontSize: 14,
+    letterSpacing: -0.3,
+    marginTop: 1,
+  },
+  reviewBarMeta: {
+    fontFamily: fonts.regular,
+    fontSize: 7.5,
+    color: colors.faint,
+    marginTop: 1,
+  },
+  reviewBarSlow: {
+    fontFamily: fonts.medium,
+    fontSize: 7,
+    color: colors.gold,
+    marginTop: 1,
+  },
+  reviewBarWrong: {
+    fontFamily: fonts.medium,
+    fontSize: 7,
+    color: colors.rose,
+    marginTop: 1,
+  },
+  reviewCells: {
+    flex: 1,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'flex-end',
+    gap: 4,
+  },
+  reviewCell: {
+    width: 42,
+    height: 38,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 2,
+  },
+  reviewCellString: {
+    fontFamily: fonts.semibold,
+    fontSize: 7,
+  },
+  reviewCellFret: {
+    fontFamily: fonts.semibold,
+    fontSize: 10,
+    color: colors.text,
+    marginTop: 0,
+  },
+  reviewWrongDot: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.rose,
+  },
+  followReviewNote: {
+    fontFamily: fonts.regular,
+    fontSize: 8,
+    lineHeight: 12,
+    color: colors.faint,
+    marginTop: 10,
+  },
+
   pressed: {
     opacity: 0.65,
   },

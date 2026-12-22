@@ -37,7 +37,7 @@ export type ActivityType =
   | 'badge'
   | 'system';
 
-export type RiffMode = 'learn' | 'perform';
+export type RiffMode = 'follow' | 'learn' | 'perform';
 
 export type RiffTechnique = 'slide' | 'legato' | 'bend';
 
@@ -72,26 +72,61 @@ export interface RiffChart {
   createdAt?: string;
 }
 
-export type RiffNoteGrade = 'perfect' | 'good' | 'late' | 'miss' | 'wrong';
+export type RiffNoteGrade =
+  | 'perfect'
+  | 'good'
+  | 'late'
+  | 'miss'
+  | 'wrong'
+  | 'hit'
+  | 'skipped'
+  | 'missed';
 
 export interface RiffNoteResult {
   index: number;
   expectedMidi: number;
   detectedMidi?: number;
   pitchCorrect: boolean;
+  /** Legacy timed-mode timing. Follow mode derives speed from playedAtMs/intervalMs. */
   timingMs?: number;
+  /** Legacy timed-mode timing score. Follow mode stores 0. */
   timingScore: number;
   grade: RiffNoteGrade;
+  /** Follow mode: matched note onset in milliseconds from the start of the take. */
+  playedAtMs?: number;
+  /** Follow mode: milliseconds since the previous matched onset, when usable. */
+  intervalMs?: number;
+  /** Follow mode: tab beat distance from the previous matched note. */
+  intervalBeats?: number;
+  /** Follow mode: local BPM for the interval ending at this note. */
+  localBpm?: number;
+  /** Follow mode: extra time versus recent pace when a transition dragged. */
+  hesitationMs?: number;
+  /** Follow mode: note length from the native onNoteEnd event, when available. */
+  durationMs?: number;
+}
+
+export interface RiffFollowWrongAttempt {
+  expectedIndex: number;
+  expectedMidi: number;
+  heardMidi: number;
+  /** Milliseconds from the start of the Follow take. */
+  atMs: number;
+  durationMs?: number;
 }
 
 export interface RiffTake {
   id: string;
   chartId: string;
   chartTitle: string;
+  /** 'follow' for adaptive takes; 'learn' and 'perform' remain readable legacy takes. */
   mode: RiffMode;
+  /** Follow mode stores the chart's reference BPM; legacy takes store practice tempo. */
   tempo: number;
   pitchAccuracy: number;
+  /** Legacy timed-mode timing accuracy. Follow mode stores 0. */
   timingAccuracy: number;
+  /** Follow mode uses note accuracy (0-100) so slow clean takes are not penalised. */
   score: number;
   streak: number;
   notesHit: number;
@@ -101,6 +136,15 @@ export interface RiffTake {
   xpAwarded: number;
   noteResults: RiffNoteResult[];
   createdAt: string;
+  /** Follow mode: measured average BPM, excluding pauses. */
+  averageBpm?: number;
+  /** Follow mode: average BPM as a percentage of the chart reference tempo. */
+  speedPercent?: number;
+  /** Follow mode: wrong pitches heard while the tab stayed on the expected note. */
+  wrongAttempts?: RiffFollowWrongAttempt[];
+  skippedCount?: number;
+  missedCount?: number;
+  hesitationCount?: number;
 }
 
 export interface MetricDef {
@@ -306,7 +350,7 @@ export interface AppSettings {
   riffFretEnd: number;
   /** Last riff selected in the trainer library. */
   riffActiveChartId: string;
-  /** Chosen practice tempo (BPM, 30–200) per riff chart ID. */
+  /** Legacy saved practice tempos (BPM, 30–200). Follow mode ignores these. */
   riffTempos: Record<string, number>;
 }
 
