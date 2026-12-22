@@ -1,5 +1,8 @@
 import Slider from '@react-native-community/slider';
+import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { LinearGradient } from 'expo-linear-gradient';
+import * as Sharing from 'expo-sharing';
 import React, {
   useCallback,
   useEffect,
@@ -40,18 +43,16 @@ import {
   SectionHeader,
   TopBar,
 } from '../components/ui';
+import { RIFF_CHARTS, STRING_LABELS } from '../data/riffCharts';
 import {
-  EK_HASEENA_THI,
-  OPEN_STRING_MIDI,
-  RIFF_CHARTS,
-  STRING_LABELS,
-} from '../data/riffCharts';
-import {
+  barCountForChart,
+  beatsPerBar,
   buildRiffChartFromNotes,
   fretForMidiOnString,
   midiToFrequency,
   midiToNoteName,
   minRmsToDb,
+  openStringMidisForChart,
   placeMidiOnGuitar,
   sensitivityToMinRms,
   slideLabel,
@@ -69,7 +70,16 @@ import {
   type RiffFollowRun,
   type RiffFollowSummary,
 } from '../logic/riffFollow';
+import {
+  buildRiffLibrary,
+  parseRiffChartFile,
+  resolveActiveRiffChartId,
+  riffExportFileName,
+  serializeRiffChartFile,
+  type RiffLibraryItem,
+} from '../logic/riffLibrary';
 import { useApp } from '../state/AppState';
+import { makeId } from '../state/factory';
 import { colors, fonts, radii } from '../theme';
 import type {
   AppSettings,
@@ -244,9 +254,11 @@ function liveFollowStats(run: RiffFollowRun): {
 export function RiffTrainerScreen({
   chartId,
   onBack,
+  onOpenEditor,
 }: {
   chartId?: string;
   onBack: () => void;
+  onOpenEditor?: (chartId?: string) => void;
 }) {
   const {
     state,
@@ -254,23 +266,51 @@ export function RiffTrainerScreen({
     updateSettings,
     saveRiffChart,
     deleteRiffChart,
+    resetRiffChart,
+    showToast,
   } = useApp();
   const insets = useSafeAreaInsets();
-  const allCharts = useMemo(
-    () => [...RIFF_CHARTS, ...(state?.customRiffs ?? [])],
+  const library = useMemo(
+    () => buildRiffLibrary(state?.customRiffs),
     [state?.customRiffs],
   );
-  const [activeChartId, setActiveChartId] = useState(
-    () => state?.settings.riffActiveChartId ?? chartId ?? EK_HASEENA_THI.id,
+  const allCharts = useMemo(
+    () => library.map((item) => item.chart),
+    [library],
+  );
+  const [activeChartId, setActiveChartId] = useState(() =>
+    resolveActiveRiffChartId(
+      state?.settings.riffActiveChartId ?? chartId,
+      state?.customRiffs,
+    ),
+  );
+  const activeItem = useMemo(
+    () => library.find((item) => item.chart.id === activeChartId) ?? library[0],
+    [activeChartId, library],
   );
   const chart = useMemo(
-    () => allCharts.find((item) => item.id === activeChartId) ?? allCharts[0] ?? EK_HASEENA_THI,
-    [activeChartId, allCharts],
+    () => activeItem?.chart ?? allCharts[0] ?? RIFF_CHARTS[0],
+    [activeItem, allCharts],
   );
   const lanes = useMemo(
     () => [...new Set(chart.notes.map((note) => note.string))].sort((a, b) => a - b),
     [chart.notes],
   );
+  const [exportingId, setExportingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!state?.settings.riffActiveChartId) return;
+    const settingsActive = resolveActiveRiffChartId(
+      state.settings.riffActiveChartId,
+      state.customRiffs,
+    );
+    if (
+      settingsActive !== activeChartId &&
+      library.some((item) => item.chart.id === settingsActive)
+    ) {
+      setActiveChartId(settingsActive);
+    }
+  }, [activeChartId, library, state?.customRiffs, state?.settings.riffActiveChartId]);
   const calibration = state?.settings.riffCalibrationMs ?? 80;
 
   const engineRef = useRef<RiffEngine>(createEngine());
@@ -799,13 +839,13 @@ export function RiffTrainerScreen({
   const saveRecording = useCallback(() => {
     if (!recordNotes.length) return;
     const nextChart = buildRiffChartFromNotes({
-      id: `custom-${Date.now().toString(36)}`,
+      id: makeId('riff'),
       title: recordTitle,
       tempo: recordTempo,
       notes: recordNotes,
       createdAt: new Date().toISOString(),
     });
-    saveRiffChart(nextChart);
+    if (!saveRiffChart(nextChart)) return;
     setActiveChartId(nextChart.id);
     setRecordNotes([]);
     setRecordTitle('');
@@ -858,6 +898,24 @@ export function RiffTrainerScreen({
     [clearFeedback, clearFinishTimer, resetTuneDisplay, updateSettings],
   );
 
+  const confirmResetRiff = useCallback(
+    (item: RiffChart) => {
+      Alert.alert(
+        'Reset to bundled default?',
+        `Your local edits to "${item.title}" will be discarded and the bundled chart restored.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Reset',
+            style: 'destructive',
+            onPress: () => resetRiffChart(item.id),
+          },
+        ],
+      );
+    },
+    [resetRiffChart],
+  );
+
   const confirmDeleteRiff = useCallback(
     (item: RiffChart) => {
       Alert.alert('Delete riff?', `"${item.title}" will be removed from the library.`, [
@@ -866,16 +924,113 @@ export function RiffTrainerScreen({
           text: 'Delete',
           style: 'destructive',
           onPress: () => {
+            const fallback = library.find(
+              (entry) => entry.chart.id !== item.id,
+            )?.chart.id;
             deleteRiffChart(item.id);
-            if (activeChartId === item.id) {
-              setActiveChartId(EK_HASEENA_THI.id);
+            if (activeChartId === item.id && fallback) {
+              setActiveChartId(fallback);
             }
           },
         },
       ]);
     },
-    [activeChartId, deleteRiffChart],
+    [activeChartId, deleteRiffChart, library],
   );
+
+  const exportRiff = useCallback(
+    async (item: RiffChart) => {
+      if (exportingId) return;
+      setExportingId(item.id);
+      try {
+        const directory = FileSystem.cacheDirectory;
+        if (!directory) {
+          showToast('No writable cache directory available.', 'danger');
+          return;
+        }
+        const fileUri = `${directory}${riffExportFileName(item)}`;
+        await FileSystem.writeAsStringAsync(
+          fileUri,
+          serializeRiffChartFile(item),
+        );
+        if (!(await Sharing.isAvailableAsync())) {
+          showToast('Sharing is not available on this device.', 'danger');
+          return;
+        }
+        await Sharing.shareAsync(fileUri, {
+          mimeType: 'application/json',
+          dialogTitle: `Export ${item.title}`,
+          UTI: 'public.json',
+        });
+      } catch {
+        showToast('Could not export that riff.', 'danger');
+      } finally {
+        setExportingId(null);
+      }
+    },
+    [exportingId, showToast],
+  );
+
+  const importRiff = useCallback(async () => {
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: ['application/json', 'text/plain'],
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (picked.canceled || !picked.assets.length) return;
+      const json = await FileSystem.readAsStringAsync(picked.assets[0].uri);
+      const outcome = parseRiffChartFile(json, { fallbackId: makeId('riff') });
+      if (!outcome.ok) {
+        Alert.alert('Import failed', outcome.errors.slice(0, 8).join('\n'));
+        return;
+      }
+      const incoming = outcome.chart;
+      const currentLibrary = buildRiffLibrary(state?.customRiffs);
+      const collision = currentLibrary.find(
+        (item) => item.chart.id === incoming.id,
+      );
+      if (collision) {
+        Alert.alert(
+          'Riff already exists',
+          `"${collision.chart.title}" (${incoming.id}) is already in your library.`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Import as copy',
+              onPress: () => {
+                const copy: RiffChart = {
+                  ...incoming,
+                  id: makeId('riff'),
+                  title: `${incoming.title} (copy)`.slice(0, 80),
+                  custom: true,
+                };
+                if (saveRiffChart(copy)) setActiveChartId(copy.id);
+              },
+            },
+            {
+              text: collision.builtIn ? 'Replace bundled' : 'Replace',
+              style: 'destructive',
+              onPress: () => {
+                const replacement: RiffChart = {
+                  ...incoming,
+                  id: collision.chart.id,
+                  custom: !collision.builtIn,
+                };
+                if (saveRiffChart(replacement)) {
+                  setActiveChartId(collision.chart.id);
+                }
+              },
+            },
+          ],
+        );
+        return;
+      }
+      if (saveRiffChart(incoming)) setActiveChartId(incoming.id);
+    } catch {
+      showToast('Could not import that file.', 'danger');
+    }
+  }, [saveRiffChart, showToast, state?.customRiffs]);
 
   const toggleMic = useCallback(async () => {
     if (micStatus === 'on') {
@@ -950,6 +1105,8 @@ export function RiffTrainerScreen({
         micStatus={micStatus}
         micError={micError}
         settings={state?.settings}
+        openStringMidis={openStringMidisForChart(chart)}
+        tuningLabel={chart.tuning}
         updateSettings={(next) => updateSettings(next, { silent: true })}
         onBack={quitToLobby}
         onToggleMic={toggleMic}
@@ -979,8 +1136,7 @@ export function RiffTrainerScreen({
 
   const micOn = micStatus === 'on';
   const level = clamp((levelDb + 60) / 55, 0, 1);
-  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
-  const bars = Math.max(1, Math.ceil(chart.totalBeats / beatsPerBar));
+  const bars = barCountForChart(chart);
 
   return (
     <Screen bottomPadding={40}>
@@ -1039,74 +1195,118 @@ export function RiffTrainerScreen({
         ) : null}
       </LinearGradient>
 
-      <SectionHeader title="Riff library" note={`${allCharts.length} riffs`} />
+      <SectionHeader title="Riff library" note={`${library.length} riffs`} />
       <Card style={styles.card}>
-        {allCharts.map((item, index) => {
+        {library.map((entry: RiffLibraryItem, index) => {
+          const item = entry.chart;
           const active = item.id === chart.id;
-          const custom = Boolean(item.custom);
+          const sourceLabel = entry.builtIn
+            ? entry.overridden
+              ? 'Bundled · edited'
+              : 'Bundled'
+            : 'Custom';
           return (
-            <Pressable
+            <View
               key={item.id}
-              onPress={() => selectChart(item.id)}
-              style={({ pressed }) => [
-                styles.libraryRow,
-                index === allCharts.length - 1 && styles.takeRowLast,
-                pressed && styles.pressed,
+              style={[
+                styles.libraryItem,
+                index === library.length - 1 && styles.takeRowLast,
               ]}
             >
-              <View
-                style={[
-                  styles.libraryIcon,
-                  active && {
-                    borderColor: colors.tealBorder,
-                    backgroundColor: colors.tealSoft,
-                  },
-                ]}
+              <Pressable
+                onPress={() => selectChart(item.id)}
+                style={({ pressed }) => [styles.libraryRow, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel={`Practice ${item.title}`}
               >
-                <AppIcon
-                  name="guitar"
-                  size={15}
-                  color={active ? colors.teal : colors.muted}
-                />
-              </View>
-              <View style={styles.libraryCopy}>
-                <Text style={styles.libraryTitle} numberOfLines={1}>
-                  {item.title}
-                </Text>
-                <Text style={styles.libraryMeta} numberOfLines={1}>
-                  {item.notes.length} notes · {item.tempo} BPM ref ·{' '}
-                  {custom ? 'Custom' : 'Bundled'}
-                </Text>
-              </View>
-              {active ? (
-                <Pill
-                  label="PRACTICING"
-                  color={colors.teal}
-                  background={colors.tealSoft}
-                  border={colors.tealBorder}
-                />
-              ) : null}
-              {custom ? (
-                <Pressable
-                  onPress={(event) => {
-                    event.stopPropagation();
-                    confirmDeleteRiff(item);
-                  }}
-                  hitSlop={8}
-                  style={({ pressed }) => [styles.libraryDelete, pressed && styles.pressed]}
-                  accessibilityLabel={`Delete ${item.title}`}
+                <View
+                  style={[
+                    styles.libraryIcon,
+                    active && {
+                      borderColor: colors.tealBorder,
+                      backgroundColor: colors.tealSoft,
+                    },
+                  ]}
                 >
-                  <AppIcon name="trash" size={13} color={colors.rose} />
-                </Pressable>
-              ) : null}
-            </Pressable>
+                  <AppIcon
+                    name="guitar"
+                    size={15}
+                    color={active ? colors.teal : colors.muted}
+                  />
+                </View>
+                <View style={styles.libraryCopy}>
+                  <Text style={styles.libraryTitle} numberOfLines={1}>
+                    {item.title}
+                  </Text>
+                  <Text style={styles.libraryMeta} numberOfLines={1}>
+                    {item.notes.length} notes · {item.tempo} BPM ref · {sourceLabel}
+                  </Text>
+                </View>
+                {active ? (
+                  <Pill
+                    label="PRACTICING"
+                    color={colors.teal}
+                    background={colors.tealSoft}
+                    border={colors.tealBorder}
+                  />
+                ) : null}
+              </Pressable>
+              <View style={styles.libraryActions}>
+                {onOpenEditor ? (
+                  <LibraryActionButton
+                    label="Edit"
+                    icon="edit"
+                    onPress={() => onOpenEditor(item.id)}
+                  />
+                ) : null}
+                <LibraryActionButton
+                  label={exportingId === item.id ? 'Exporting…' : 'Export'}
+                  icon="download"
+                  onPress={() => exportRiff(item)}
+                  disabled={exportingId !== null}
+                />
+                {entry.canReset ? (
+                  <LibraryActionButton
+                    label="Reset"
+                    icon="rotate-ccw"
+                    onPress={() => confirmResetRiff(item)}
+                  />
+                ) : null}
+                {entry.canDelete ? (
+                  <LibraryActionButton
+                    label="Delete"
+                    icon="trash"
+                    danger
+                    onPress={() => confirmDeleteRiff(item)}
+                  />
+                ) : null}
+              </View>
+            </View>
           );
         })}
+        <View style={styles.libraryCreateRow}>
+          {onOpenEditor ? (
+            <GoldButton
+              compact
+              label="New riff"
+              icon="plus"
+              onPress={() => onOpenEditor()}
+              style={{ flex: 1 }}
+            />
+          ) : null}
+          <OutlineButton
+            compact
+            label="Import JSON"
+            icon="upload"
+            onPress={importRiff}
+            style={{ flex: 1 }}
+          />
+        </View>
         <OutlineButton
-          label="Record a new riff"
-          icon="plus"
+          label="Record a riff from mic"
+          icon="mic"
           onPress={startRecording}
-          style={{ marginTop: 12 }}
+          style={{ marginTop: 8 }}
         />
       </Card>
 
@@ -1167,7 +1367,9 @@ export function RiffTrainerScreen({
           <View style={styles.detectDivider} />
           <View style={styles.detectBlock}>
             <Text style={styles.detectLabel}>TUNING</Text>
-            <Text style={styles.detectString}>Standard</Text>
+            <Text style={styles.detectString} numberOfLines={1}>
+              {chart.tuning}
+            </Text>
           </View>
         </View>
 
@@ -1375,6 +1577,8 @@ function TuneView({
   micStatus,
   micError,
   settings,
+  openStringMidis,
+  tuningLabel,
   updateSettings,
   onBack,
   onToggleMic,
@@ -1384,6 +1588,8 @@ function TuneView({
   micStatus: MicStatus;
   micError: string | null;
   settings: AppSettings | undefined;
+  openStringMidis: number[];
+  tuningLabel: string;
   updateSettings: (settings: Partial<AppSettings>) => void;
   onBack: () => void;
   onToggleMic: () => void;
@@ -1411,18 +1617,18 @@ function TuneView({
   const activeDetection = hold ? heldDetection : detected;
   const micOn = micStatus === 'on';
   const level = clamp((levelDb + 60) / 55, 0, 1);
-  const referenceMidi = OPEN_STRING_MIDI[referenceString] ?? 64;
+  const referenceMidi = openStringMidis[referenceString - 1] ?? 64;
   const positions = activeDetection
     ? activeStrings
         .map((string) => ({
           string,
-          fret: fretForMidiOnString(string, activeDetection.midi),
+          fret: fretForMidiOnString(string, activeDetection.midi, openStringMidis),
         }))
         .filter((position) => position.fret >= startFret && position.fret <= endFret)
     : [];
   const anyPlayable = activeDetection
     ? activeStrings.some((string) => {
-        const fret = fretForMidiOnString(string, activeDetection.midi);
+        const fret = fretForMidiOnString(string, activeDetection.midi, openStringMidis);
         return fret >= 0 && fret <= 24;
       })
     : false;
@@ -1641,6 +1847,7 @@ function TuneView({
           startFret={startFret}
           endFret={endFret}
           selectedStrings={activeStrings}
+          openStringMidis={openStringMidis}
           midi={activeDetection?.midi ?? null}
         />
 
@@ -1681,7 +1888,8 @@ function TuneView({
 
         <View style={styles.tuneReferenceRow}>
           <Text style={styles.tuneReferenceHint}>
-            Reference tone for the first selected open string ({midiToNoteName(referenceMidi)}).
+            Reference tone for the first selected open string ({midiToNoteName(referenceMidi)}) in{' '}
+            {tuningLabel}.
           </Text>
           <OutlineButton
             compact
@@ -1872,11 +2080,13 @@ const Fretboard = React.memo(function Fretboard({
   startFret,
   endFret,
   selectedStrings,
+  openStringMidis,
   midi,
 }: {
   startFret: number;
   endFret: number;
   selectedStrings: number[];
+  openStringMidis: number[];
   midi: number | null;
 }) {
   const frets = useMemo(
@@ -1890,7 +2100,10 @@ const Fretboard = React.memo(function Fretboard({
         {STRING_NUMBERS.map((string) => {
           const selected = selectedStrings.includes(string);
           const color = LANE_COLORS[string] ?? colors.violet;
-          const fret = midi === null ? null : fretForMidiOnString(string, midi);
+          const fret =
+            midi === null
+              ? null
+              : fretForMidiOnString(string, midi, openStringMidis);
           const inRange = fret !== null && fret >= startFret && fret <= endFret;
 
           return (
@@ -2067,6 +2280,49 @@ function Stepper({
         <AppIcon name="plus" size={12} color={colors.text} />
       </Pressable>
     </View>
+  );
+}
+
+function LibraryActionButton({
+  label,
+  icon,
+  onPress,
+  danger = false,
+  disabled = false,
+}: {
+  label: string;
+  icon: string;
+  onPress: () => void;
+  danger?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      style={({ pressed }) => [
+        styles.libraryAction,
+        danger && styles.libraryActionDanger,
+        disabled && styles.libraryActionDisabled,
+        pressed && !disabled && styles.pressed,
+      ]}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+    >
+      <AppIcon
+        name={icon}
+        size={11}
+        color={danger ? colors.rose : colors.muted}
+      />
+      <Text
+        style={[
+          styles.libraryActionText,
+          danger && styles.libraryActionTextDanger,
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -2311,20 +2567,20 @@ function FollowTabStrip({
   cursor: number;
 }) {
   const total = chart.notes.length;
-  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const bpb = beatsPerBar(chart);
   const lastNoteBar =
     total > 0
-      ? Math.floor(chart.notes[total - 1].startBeat / beatsPerBar)
+      ? Math.floor(chart.notes[total - 1].startBeat / bpb)
       : 0;
   const totalBars = Math.max(
     1,
     Math.ceil(
-      Math.max(chart.totalBeats, (lastNoteBar + 1) * beatsPerBar) / beatsPerBar,
+      Math.max(chart.totalBeats, (lastNoteBar + 1) * bpb) / bpb,
     ),
   );
   const focusIndex = Math.min(cursor, Math.max(0, total - 1));
   const currentBar =
-    total > 0 ? Math.floor(chart.notes[focusIndex].startBeat / beatsPerBar) : 0;
+    total > 0 ? Math.floor(chart.notes[focusIndex].startBeat / bpb) : 0;
   const visibleBars = [currentBar, currentBar + 1].filter(
     (bar) => bar >= 0 && bar < totalBars,
   );
@@ -2335,10 +2591,10 @@ function FollowTabStrip({
 
   const cellNotes = new Map<string, { note: RiffNote; index: number }>();
   chart.notes.forEach((note, index) => {
-    const bar = Math.floor(note.startBeat / beatsPerBar);
+    const bar = Math.floor(note.startBeat / bpb);
     if (!visibleBars.includes(bar)) return;
-    const beat = Math.round(note.startBeat - bar * beatsPerBar);
-    if (beat < 0 || beat >= beatsPerBar) return;
+    const beat = Math.round(note.startBeat - bar * bpb);
+    if (beat < 0 || beat >= bpb) return;
     cellNotes.set(`${bar}:${note.string}:${beat}`, { note, index });
   });
 
@@ -2371,7 +2627,7 @@ function FollowTabStrip({
           </View>
           {visibleBars.map((bar) => (
             <View key={bar} style={styles.followTabBarCells}>
-              {Array.from({ length: beatsPerBar }).map((_, beat) => {
+              {Array.from({ length: bpb }).map((_, beat) => {
                 const cell = cellNotes.get(`${bar}:${string}:${beat}`);
                 const noteResult = cell ? run.results[cell.index] : undefined;
                 const isCurrent = cell?.index === cursor;
@@ -2455,12 +2711,12 @@ function FollowView({
   const total = chart.notes.length;
   const cursor = run.cursor;
   const currentNote = chart.notes[cursor];
-  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const bpb = beatsPerBar(chart);
   const currentBarNumber = currentNote
-    ? Math.floor(currentNote.startBeat / beatsPerBar) + 1
+    ? Math.floor(currentNote.startBeat / bpb) + 1
     : null;
   const currentBeatNumber = currentNote
-    ? Math.round(currentNote.startBeat) % beatsPerBar + 1
+    ? Math.round(currentNote.startBeat) % bpb + 1
     : null;
   const live = liveFollowStats(run);
   const accuracy = total > 0 ? (live.hits / total) * 100 : 0;
@@ -2734,7 +2990,7 @@ function ResultsView({
   const speedPercent = summary.speedPercent;
   const wrongAttempts: RiffFollowWrongAttempt[] =
     saved?.take.wrongAttempts ?? run.wrongAttempts;
-  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const bpb = beatsPerBar(chart);
   const resultFor = (index: number): RiffNoteResult | undefined =>
     run.results[index] ?? saved?.take.noteResults[index];
 
@@ -2766,7 +3022,7 @@ function ResultsView({
     Array<{ note: RiffNote; index: number; result: RiffNoteResult | undefined }>
   >();
   chart.notes.forEach((note, index) => {
-    const bar = Math.floor(note.startBeat / beatsPerBar);
+    const bar = Math.floor(note.startBeat / bpb);
     const list = notesByBar.get(bar) ?? [];
     list.push({ note, index, result: resultFor(index) });
     notesByBar.set(bar, list);
@@ -2943,7 +3199,7 @@ function ResultsView({
                 : grade === 'skipped'
                   ? 'skipped'
                   : 'not played';
-              const bar = Math.floor(entry.note.startBeat / beatsPerBar) + 1;
+              const bar = Math.floor(entry.note.startBeat / bpb) + 1;
               return (
                 <View
                   key={entry.index}
@@ -3359,13 +3615,52 @@ const styles = StyleSheet.create({
     color: colors.muted,
     marginTop: 5,
   },
+  libraryItem: {
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.07)',
+  },
   libraryRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255,255,255,0.07)',
+  },
+  libraryActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 8,
+  },
+  libraryAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: 'rgba(255,255,255,0.03)',
+  },
+  libraryActionDanger: {
+    borderColor: colors.roseBorder,
+    backgroundColor: colors.roseSoft,
+  },
+  libraryActionDisabled: {
+    opacity: 0.45,
+  },
+  libraryActionText: {
+    fontFamily: fonts.semibold,
+    fontSize: 8.5,
+    color: colors.muted,
+  },
+  libraryActionTextDanger: {
+    color: colors.rose,
+  },
+  libraryCreateRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 12,
   },
   libraryIcon: {
     width: 34,
@@ -3391,16 +3686,6 @@ const styles = StyleSheet.create({
     fontSize: 8,
     color: colors.faint,
     marginTop: 2,
-  },
-  libraryDelete: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: colors.roseBorder,
-    backgroundColor: colors.roseSoft,
   },
   tuneMultiRow: {
     flexDirection: 'row',

@@ -190,6 +190,75 @@ test('fresh/demo state, legacy saved data, and JSON backups remain compatible', 
   assert.equal(normalizedBackup.nutritionReceipts[0].payload.caloriesKcal, 0);
   assert.equal(normalizedBackup.nutritionReceipts[0].payload.proteinG, 12);
 
+  // Legacy custom riffs stay readable; malformed riffs are dropped and bundled
+  // overrides are normalized without losing the active selection.
+  const customRiff = {
+    id: 'legacy-custom-riff',
+    title: 'Legacy custom',
+    artist: 'Custom',
+    source: 'Played into Peritia',
+    tuning: 'Standard E A D G B e',
+    tempo: 100,
+    timeSignature: [4, 4],
+    difficulty: 'easy',
+    custom: true,
+    notes: [
+      { startBeat: 0, durationBeats: 1, midi: 64, string: 1, fret: 0 },
+      { startBeat: 1, durationBeats: 1, midi: 65, string: 1, fret: 1 },
+    ],
+    totalBeats: 4,
+  };
+  const bundledOverride = {
+    id: 'ek-haseena-thi-lead',
+    title: 'My edited take',
+    artist: 'Kishore Kumar · Karz',
+    source: 'Edited on device',
+    tuning: 'Drop D (D A D G B e)',
+    tempo: 90,
+    timeSignature: [4, 4],
+    difficulty: 'medium',
+    custom: true,
+    notes: [{ startBeat: 0, durationBeats: 1, midi: 40, string: 6, fret: 2 }],
+    totalBeats: 4,
+  };
+  const riffBackup = JSON.parse(
+    JSON.stringify({
+      ...fresh,
+      settings: { ...fresh.settings, riffActiveChartId: 'legacy-custom-riff' },
+      customRiffs: [
+        customRiff,
+        bundledOverride,
+        { id: 'broken-riff', title: 'Broken', notes: [] },
+        null,
+      ],
+    }),
+  ) as unknown as AppState;
+  assert.equal(appState.isAppState(riffBackup), true);
+  const normalizedRiffs = appState.normalizeImported(riffBackup);
+  assert.equal(normalizedRiffs.customRiffs.length, 2);
+  const savedCustom = normalizedRiffs.customRiffs.find(
+    (chart) => chart.id === 'legacy-custom-riff',
+  );
+  assert.ok(savedCustom);
+  assert.equal(savedCustom.custom, true);
+  assert.deepEqual(savedCustom.openStringMidis, [64, 59, 55, 50, 45, 40]);
+  const savedOverride = normalizedRiffs.customRiffs.find(
+    (chart) => chart.id === 'ek-haseena-thi-lead',
+  );
+  assert.ok(savedOverride);
+  assert.equal('custom' in savedOverride, false);
+  assert.deepEqual(savedOverride.openStringMidis, [64, 59, 55, 50, 45, 38]);
+  assert.equal(savedOverride.notes[0].midi, 40);
+  assert.equal(normalizedRiffs.settings.riffActiveChartId, 'legacy-custom-riff');
+
+  const missingActive = JSON.parse(JSON.stringify(fresh)) as AppState;
+  missingActive.settings.riffActiveChartId = 'deleted-custom-riff';
+  missingActive.customRiffs = [];
+  assert.equal(
+    appState.normalizeImported(missingActive).settings.riffActiveChartId,
+    'ek-haseena-thi-lead',
+  );
+
   // No scoring fields are added or recomputed; Vitality remains source-compatible.
   assert.equal('recentVitalsScore' in normalizedBackup, false);
   assert.equal('vitalityWeight' in normalizedBackup, false);

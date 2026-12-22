@@ -65,11 +65,17 @@ export interface RiffChart {
   tempo: number;
   timeSignature: [number, number];
   difficulty: 'easy' | 'medium' | 'hard';
+  /**
+   * MIDI note of each open string, indexed by string number - 1
+   * (0 = string 1 high e, 5 = string 6 low E). Defaults to standard tuning.
+   */
+  openStringMidis?: number[];
   notes: RiffNote[];
   totalBeats: number;
-  /** True for riffs recorded inside Peritia. */
+  /** True for riffs recorded or created inside Peritia. */
   custom?: boolean;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export type RiffNoteGrade =

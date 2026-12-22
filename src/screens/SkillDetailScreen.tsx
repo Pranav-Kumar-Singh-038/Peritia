@@ -15,6 +15,8 @@ import {
   SectionHeader,
   TopBar,
 } from '../components/ui';
+import { beatsPerBar } from '../logic/riff';
+import { buildRiffLibrary, resolveActiveRiffChartId } from '../logic/riffLibrary';
 import {
   computeWeightedScore,
   getRankGate,
@@ -44,8 +46,19 @@ export function SkillDetailScreen({
   const skill = state.skills.find((item) => item.id === skillId);
   if (!skill) return null;
   const tracked = skill.assessedAt !== null;
-  const guitarTakes = state.riffTakes.filter((take) => take.chartId === 'ek-haseena-thi-lead');
+  const riffLibrary = buildRiffLibrary(state.customRiffs);
+  const activeRiffId = resolveActiveRiffChartId(
+    state.settings.riffActiveChartId,
+    state.customRiffs,
+  );
+  const activeRiff =
+    riffLibrary.find((item) => item.chart.id === activeRiffId)?.chart ??
+    riffLibrary[0]?.chart;
+  const guitarTakes = state.riffTakes;
   const bestGuitarTake = guitarTakes.reduce((best, take) => Math.max(best, take.score), 0);
+  const activeRiffBars = activeRiff
+    ? Math.max(1, Math.ceil(activeRiff.totalBeats / beatsPerBar(activeRiff)))
+    : 0;
   const gate = getRankGate(skill, state.metDemoKeys);
   const weighted = computeWeightedScore(skill.metrics, skill.scores);
   const currentRank = rankIndexForLevel(skill.level);
@@ -221,13 +234,16 @@ export function SkillDetailScreen({
                     />
                   </View>
                   <Text style={styles.riffBody}>
-                    Play “Ek Haseena Thi” into the mic. Follow mode waits on each tab note
-                    and adapts to your pace; accuracy and speed are scored separately.
+                    {activeRiff
+                      ? `Play “${activeRiff.title}” or any riff in your library into the mic. Follow mode waits on each tab note and adapts to your pace; accuracy and speed are scored separately.`
+                      : 'Play a riff in your library into the mic. Follow mode waits on each tab note and adapts to your pace; accuracy and speed are scored separately.'}
                   </Text>
                   <Text style={styles.riffMeta}>
                     {guitarTakes.length
-                      ? `${guitarTakes.length} takes · best ${Math.round(bestGuitarTake)}`
-                      : 'Mic check · calibration · 24-bar chart'}
+                      ? `${guitarTakes.length} takes · best ${Math.round(bestGuitarTake)}${activeRiff ? ` · active: ${activeRiff.title} (${activeRiffBars} bars)` : ''}`
+                      : activeRiff
+                        ? `Mic check · calibration · active: ${activeRiff.title} (${activeRiffBars} bars)`
+                        : 'Mic check · calibration · riff library'}
                   </Text>
                 </View>
                 <AppIcon name="chevronRight" size={16} color={colors.faint} />

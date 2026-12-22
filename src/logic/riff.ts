@@ -1,4 +1,10 @@
-import { OPEN_STRING_MIDI, STRING_LABELS } from '../data/riffCharts';
+import {
+  STANDARD_TUNING_LABEL,
+  STANDARD_TUNING_MIDI,
+  STRING_LABELS,
+  TUNING_PRESETS,
+  type RiffTuningPreset,
+} from '../data/riffCharts';
 import type { RiffChart, RiffNote, RiffNoteGrade, RiffNoteResult, RiffTake } from '../types';
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -42,8 +48,84 @@ export function stringLabel(string: number): string {
   return STRING_LABELS[string] ?? String(string);
 }
 
-export function midiForFret(string: number, fret: number): number {
-  return (OPEN_STRING_MIDI[string] ?? 64) + fret;
+export function isValidOpenStringMidis(value: unknown): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length === 6 &&
+    value.every(
+      (midi) =>
+        typeof midi === 'number' &&
+        Number.isInteger(midi) &&
+        midi >= 0 &&
+        midi <= 127,
+    )
+  );
+}
+
+export function tuningPresetForLabel(
+  label: string | undefined,
+): RiffTuningPreset | null {
+  if (!label) return null;
+  const normalized = label.trim().toLowerCase();
+  return (
+    TUNING_PRESETS.find(
+      (preset) => preset.label.trim().toLowerCase() === normalized,
+    ) ?? null
+  );
+}
+
+/** Open-string MIDI notes for a chart, falling back to its tuning label or standard tuning. */
+export function openStringMidisForChart(
+  chart: Pick<RiffChart, 'openStringMidis' | 'tuning'> | null | undefined,
+): number[] {
+  if (chart && isValidOpenStringMidis(chart.openStringMidis)) {
+    return [...chart.openStringMidis];
+  }
+  const preset = tuningPresetForLabel(chart?.tuning);
+  if (preset) return [...preset.openStringMidis];
+  return [...STANDARD_TUNING_MIDI];
+}
+
+function openStringMidiForTuning(openStringMidis: number[], string: number): number {
+  const value = openStringMidis[string - 1];
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return STANDARD_TUNING_MIDI[string - 1] ?? 64;
+}
+
+export function midiForFret(
+  string: number,
+  fret: number,
+  openStringMidis: number[] = STANDARD_TUNING_MIDI,
+): number {
+  return openStringMidiForTuning(openStringMidis, string) + fret;
+}
+
+/** Beats per bar from the chart time signature numerator. */
+export function beatsPerBar(
+  chart: Pick<RiffChart, 'timeSignature'>,
+): number {
+  const numerator = chart.timeSignature?.[0];
+  if (typeof numerator !== 'number' || !Number.isFinite(numerator)) return 4;
+  return Math.max(1, Math.floor(numerator));
+}
+
+/** Total bars needed for the chart, including any trailing rest bars in totalBeats. */
+export function barCountForChart(
+  chart: Pick<RiffChart, 'timeSignature' | 'totalBeats' | 'notes'>,
+): number {
+  const bpb = beatsPerBar(chart);
+  let lastEnd = 0;
+  for (const note of chart.notes ?? []) {
+    lastEnd = Math.max(
+      lastEnd,
+      note.startBeat + Math.max(0, note.durationBeats || 0),
+    );
+  }
+  const totalBeats =
+    typeof chart.totalBeats === 'number' && Number.isFinite(chart.totalBeats)
+      ? chart.totalBeats
+      : 0;
+  return Math.max(1, Math.ceil(Math.max(totalBeats, lastEnd) / bpb));
 }
 
 /** Maps the user-facing 0–100 sensitivity to the native noise gate in RMS. */
@@ -59,8 +141,12 @@ export function minRmsToDb(minRms: number): number {
 }
 
 /** Fret position of a pitch on one string. Negative means below the open string. */
-export function fretForMidiOnString(string: number, midi: number): number {
-  return Math.round(midi) - (OPEN_STRING_MIDI[string] ?? 64);
+export function fretForMidiOnString(
+  string: number,
+  midi: number,
+  openStringMidis: number[] = STANDARD_TUNING_MIDI,
+): number {
+  return Math.round(midi) - openStringMidiForTuning(openStringMidis, string);
 }
 
 export function positionLabel(string: number, fret: number): string {
@@ -69,23 +155,24 @@ export function positionLabel(string: number, fret: number): string {
   return `${stringLabel(string)} · fret ${fret}`;
 }
 
-/** Guitar range used by the recorder: low E open to high e 24th fret. */
+/** Standard-tuning guitar range used by the recorder: low E open to high e 24th fret. */
 export const GUITAR_MIN_MIDI = 40;
 export const GUITAR_MAX_MIDI = 88;
 
 /**
  * Places a detected pitch on the guitar using the lowest available fret.
- * With standard tuning this also selects the thinnest string that can play it.
+ * Pass the chart tuning to place alternate-tuning notes correctly.
  */
 export function placeMidiOnGuitar(
   midi: number,
+  openStringMidis: number[] = STANDARD_TUNING_MIDI,
 ): { midi: number; string: number; fret: number } | null {
   const rounded = Math.round(midi);
-  if (rounded < GUITAR_MIN_MIDI || rounded > GUITAR_MAX_MIDI) return null;
+  if (rounded < 0 || rounded > 127) return null;
 
   let best: { string: number; fret: number } | null = null;
   for (const string of [1, 2, 3, 4, 5, 6]) {
-    const fret = rounded - (OPEN_STRING_MIDI[string] ?? 64);
+    const fret = rounded - openStringMidiForTuning(openStringMidis, string);
     if (fret < 0 || fret > 24) continue;
     if (!best || fret < best.fret || (fret === best.fret && string < best.string)) {
       best = { string, fret };
@@ -120,7 +207,8 @@ export function buildRiffChartFromNotes({
     title: title.trim() || 'My riff',
     artist: 'Custom',
     source: 'Played into Peritia',
-    tuning: 'Standard E A D G B e',
+    tuning: STANDARD_TUNING_LABEL,
+    openStringMidis: [...STANDARD_TUNING_MIDI],
     tempo,
     timeSignature: [4, 4],
     difficulty: 'easy',
@@ -143,15 +231,26 @@ export function describeNote(note: RiffNote): string {
 }
 
 /** Pitches that count as a correct hit for a note (slide endpoints included). */
-export function acceptedMidis(note: RiffNote): number[] {
+export function acceptedMidis(
+  note: RiffNote,
+  openStringMidis: number[] = STANDARD_TUNING_MIDI,
+): number[] {
   const pitches = new Set<number>([note.midi]);
-  if (typeof note.slideFrom === 'number') pitches.add(midiForFret(note.string, note.slideFrom));
-  if (typeof note.slideTo === 'number') pitches.add(midiForFret(note.string, note.slideTo));
+  if (typeof note.slideFrom === 'number') {
+    pitches.add(midiForFret(note.string, note.slideFrom, openStringMidis));
+  }
+  if (typeof note.slideTo === 'number') {
+    pitches.add(midiForFret(note.string, note.slideTo, openStringMidis));
+  }
   return [...pitches];
 }
 
-export function isPitchAccepted(note: RiffNote, detectedMidi: number): boolean {
-  return acceptedMidis(note).includes(Math.round(detectedMidi));
+export function isPitchAccepted(
+  note: RiffNote,
+  detectedMidi: number,
+  openStringMidis: number[] = STANDARD_TUNING_MIDI,
+): boolean {
+  return acceptedMidis(note, openStringMidis).includes(Math.round(detectedMidi));
 }
 
 export function timingGrade(timingMs: number | undefined): RiffNoteResult['grade'] {

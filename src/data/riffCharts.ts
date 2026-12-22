@@ -22,6 +22,50 @@ export const STRING_LABELS: Record<number, string> = {
   6: 'E',
 };
 
+export const STANDARD_TUNING_LABEL = 'Standard E A D G B e';
+
+/** Open-string MIDI values indexed by string number - 1 (1 = high e ... 6 = low E). */
+export const STANDARD_TUNING_MIDI = [64, 59, 55, 50, 45, 40];
+
+export interface RiffTuningPreset {
+  id: string;
+  label: string;
+  openStringMidis: number[];
+}
+
+export const TUNING_PRESETS: RiffTuningPreset[] = [
+  {
+    id: 'standard',
+    label: STANDARD_TUNING_LABEL,
+    openStringMidis: STANDARD_TUNING_MIDI,
+  },
+  {
+    id: 'drop-d',
+    label: 'Drop D (D A D G B e)',
+    openStringMidis: [64, 59, 55, 50, 45, 38],
+  },
+  {
+    id: 'eb-standard',
+    label: 'Eb Standard (Eb Ab Db Gb Bb eb)',
+    openStringMidis: [63, 58, 54, 49, 44, 39],
+  },
+  {
+    id: 'd-standard',
+    label: 'D Standard (D G C F A D)',
+    openStringMidis: [62, 57, 53, 48, 43, 38],
+  },
+  {
+    id: 'open-g',
+    label: 'Open G (D G D G B D)',
+    openStringMidis: [62, 59, 55, 50, 43, 38],
+  },
+  {
+    id: 'dadgad',
+    label: 'DADGAD (D A D G A D)',
+    openStringMidis: [62, 57, 55, 50, 45, 38],
+  },
+];
+
 function note(
   bar: number,
   beat: number,
@@ -56,7 +100,7 @@ export const EK_HASEENA_THI: RiffChart = {
   title: 'Ek Haseena Thi',
   artist: 'Kishore Kumar · Karz',
   source: 'Soundslice TAB screenshot (transcribed)',
-  tuning: 'Standard E A D G B e',
+  tuning: STANDARD_TUNING_LABEL,
   tempo: 100,
   timeSignature: [4, 4],
   difficulty: 'medium',

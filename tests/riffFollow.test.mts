@@ -296,6 +296,63 @@ test('onNoteEnd duration attaches to the matched hit', () => {
   assert.equal(ended.results[0].durationMs, 420);
 });
 
+test('follow mode pitch matching uses the chart tuning and meter', () => {
+  const dropDChart = makeChart(
+    [
+      {
+        startBeat: 0,
+        durationBeats: 1,
+        midi: 40,
+        string: 6,
+        fret: 2,
+        technique: 'slide',
+        slideFrom: 0,
+        slideTo: 4,
+      },
+      { startBeat: 1, durationBeats: 1, midi: 43, string: 6, fret: 5 },
+    ],
+    {
+      tuning: 'Drop D (D A D G B e)',
+      openStringMidis: [64, 59, 55, 50, 45, 38],
+      totalBeats: 4,
+    },
+  );
+  const dropDRun = play(dropDChart, createFollowRun(0, dropDChart.id), [
+    { midi: 42, atMs: 0 }, // slide endpoint on the low D string
+    { midi: 43, atMs: 600 },
+  ]);
+  assert.equal(dropDRun.cursor, 2);
+  assert.equal(dropDRun.wrongAttempts.length, 0);
+
+  const meterChart = makeChart(
+    Array.from({ length: 6 }, (_, index) => ({
+      startBeat: index,
+      durationBeats: 1,
+      midi: 60 + index,
+      string: 1,
+      fret: index,
+    })),
+    { timeSignature: [3, 4], totalBeats: 6 },
+  );
+  const partialRun = play(meterChart, createFollowRun(0, meterChart.id), [
+    { midi: 60, atMs: 0 },
+    { midi: 61, atMs: 600 },
+    { midi: 62, atMs: 1200 },
+    { midi: 63, atMs: 1900 },
+  ]);
+  assert.equal(partialRun.cursor, 4);
+  const restarted = restartFollowBar(partialRun, meterChart);
+  assert.equal(restarted.cursor, 3);
+  assert.deepEqual(Object.keys(restarted.results).map(Number).sort(), [0, 1, 2]);
+  const summary = summarizeFollowRun(restarted, meterChart);
+  assert.equal(summary.bars.length, 2);
+  assert.equal(summary.bars[0].startBeat, 0);
+  assert.equal(summary.bars[0].endBeat, 3);
+  assert.equal(summary.bars[1].startBeat, 3);
+  assert.equal(summary.bars[1].endBeat, 6);
+  assert.equal(summary.bars[1].notesTotal, 3);
+});
+
 test('takeSummary labels Follow takes and still reads legacy takes', () => {
   const chart = lineChart(2, 100);
   const summary = summarizeFollowRun(

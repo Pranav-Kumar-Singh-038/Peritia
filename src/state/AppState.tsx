@@ -11,10 +11,15 @@ import React, {
 } from 'react';
 import { BADGE_BY_ID, evaluateBadges } from '../data/badges';
 import { CURATED_QUEST_BY_ID, questDifficultyXp, STARTER_SIDE_QUESTS } from '../data/quests';
-import { EK_HASEENA_THI } from '../data/riffCharts';
 import { computeFinance, financeLevelWithGate, financeMetricsFromCheckin } from '../logic/finance';
 import { mergeReceipts as mergeReceiptList } from '../logic/nutritionReceipts';
 import { clampRiffTempo } from '../logic/riff';
+import {
+  buildRiffLibrary,
+  normalizeRiffCharts,
+  resolveActiveRiffChartId,
+  validateRiffChart,
+} from '../logic/riffLibrary';
 import {
   applyPracticeXp,
   getRankGate,
@@ -145,8 +150,9 @@ interface AppContextValue {
     missedCount?: number;
     hesitationCount?: number;
   }) => { take: RiffTake; xp: number; levelsGained: number } | null;
-  saveRiffChart: (chart: RiffChart) => void;
+  saveRiffChart: (chart: RiffChart) => boolean;
   deleteRiffChart: (id: string) => void;
+  resetRiffChart: (id: string) => void;
   importState: (json: string) => { ok: boolean; error?: string };
   eraseAllData: () => Promise<void>;
   loadDemoProfile: () => void;
@@ -360,11 +366,17 @@ export function normalizeImported(parsed: AppState): AppState {
         !completedQuestIds.has(quest.questId)
       ),
   );
+  const settings = normalizeSettings(parsed.settings, base.settings);
+  const customRiffs = normalizeRiffCharts(parsed.customRiffs);
+  settings.riffActiveChartId = resolveActiveRiffChartId(
+    settings.riffActiveChartId,
+    customRiffs,
+  );
   return {
     ...base,
     ...parsed,
     version: 1,
-    settings: normalizeSettings(parsed.settings, base.settings),
+    settings,
     skills: parsed.skills.length ? parsed.skills : base.skills,
     activeQuests,
     customQuests: parsed.customQuests ?? [],
@@ -377,7 +389,7 @@ export function normalizeImported(parsed: AppState): AppState {
     events: parsed.events ?? [],
     metDemoKeys: parsed.metDemoKeys ?? [],
     riffTakes: normalizeRiffTakes(parsed.riffTakes),
-    customRiffs: parsed.customRiffs ?? [],
+    customRiffs,
     streak: parsed.streak ?? base.streak,
   };
 }
@@ -1124,28 +1136,85 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const saveRiffChart = useCallback(
-    (chart: RiffChart) => {
-      if (!state) return;
+    (chart: RiffChart): boolean => {
+      if (!state) return false;
+      const now = new Date().toISOString();
+      const library = buildRiffLibrary(state.customRiffs);
+      const bundledItem = library.find(
+        (item) => item.builtIn && item.chart.id === chart.id,
+      );
+      const existing = state.customRiffs.find((item) => item.id === chart.id);
+      const validation = validateRiffChart(chart, {
+        id: chart.id,
+        custom: !bundledItem,
+        createdAt:
+          chart.createdAt ?? existing?.createdAt ?? bundledItem?.chart.createdAt ?? now,
+        updatedAt: now,
+      });
+      if (!validation.ok) {
+        showToast(validation.errors[0] ?? 'Riff could not be saved.', 'danger');
+        return false;
+      }
+      const saved: RiffChart = validation.chart;
       const draft = cloneState(state);
-      const exists = draft.customRiffs.some((item) => item.id === chart.id);
+      const exists = draft.customRiffs.some((item) => item.id === saved.id);
       draft.customRiffs = exists
-        ? draft.customRiffs.map((item) => (item.id === chart.id ? chart : item))
-        : [chart, ...draft.customRiffs].slice(0, 100);
-      draft.settings.riffActiveChartId = chart.id;
-      finalize(draft, exists ? 'Riff updated.' : 'Riff added to the library.', 'success');
+        ? draft.customRiffs.map((item) => (item.id === saved.id ? saved : item))
+        : [saved, ...draft.customRiffs].slice(0, 100);
+      draft.settings.riffActiveChartId = saved.id;
+      const message = bundledItem
+        ? bundledItem.overridden
+          ? `Bundled riff override updated · ${saved.title}`
+          : `Bundled riff overridden locally · ${saved.title}`
+        : exists
+          ? `Riff updated · ${saved.title}`
+          : `Riff added to the library · ${saved.title}`;
+      finalize(draft, message, 'success');
+      haptic('success');
+      return true;
     },
-    [state, finalize],
+    [state, finalize, haptic, showToast],
   );
 
   const deleteRiffChart = useCallback(
     (id: string) => {
       if (!state) return;
+      const item = buildRiffLibrary(state.customRiffs).find(
+        (entry) => entry.chart.id === id,
+      );
+      if (!item) return;
+      if (item.builtIn && !item.overridden) return;
       const draft = cloneState(state);
       draft.customRiffs = draft.customRiffs.filter((chart) => chart.id !== id);
-      if (draft.settings.riffActiveChartId === id) {
-        draft.settings.riffActiveChartId = EK_HASEENA_THI.id;
-      }
-      finalize(draft, 'Riff removed from the library.');
+      draft.settings.riffActiveChartId = resolveActiveRiffChartId(
+        draft.settings.riffActiveChartId,
+        draft.customRiffs,
+      );
+      finalize(
+        draft,
+        item.builtIn
+          ? 'Bundled riff restored to default.'
+          : `Riff removed from the library · ${item.chart.title}`,
+        item.builtIn ? 'success' : 'default',
+      );
+    },
+    [state, finalize],
+  );
+
+  const resetRiffChart = useCallback(
+    (id: string) => {
+      if (!state) return;
+      const item = buildRiffLibrary(state.customRiffs).find(
+        (entry) => entry.chart.id === id,
+      );
+      if (!item || !item.builtIn || !item.overridden) return;
+      const draft = cloneState(state);
+      draft.customRiffs = draft.customRiffs.filter((chart) => chart.id !== id);
+      draft.settings.riffActiveChartId = resolveActiveRiffChartId(
+        draft.settings.riffActiveChartId,
+        draft.customRiffs,
+      );
+      finalize(draft, 'Bundled riff restored to default.', 'success');
     },
     [state, finalize],
   );
@@ -1204,6 +1273,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       saveRiffTake,
       saveRiffChart,
       deleteRiffChart,
+      resetRiffChart,
       importState,
       eraseAllData,
       loadDemoProfile,
@@ -1229,6 +1299,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       saveRiffTake,
       saveRiffChart,
       deleteRiffChart,
+      resetRiffChart,
       importState,
       eraseAllData,
       loadDemoProfile,

@@ -28,6 +28,7 @@ import { OnboardingScreen } from './src/screens/OnboardingScreen';
 import { QuestBoardScreen } from './src/screens/QuestBoardScreen';
 import { QuestCompletionScreen } from './src/screens/QuestCompletionScreen';
 import { RecentNutritionScreen } from './src/screens/RecentNutritionScreen';
+import { RiffChartEditorScreen } from './src/screens/RiffChartEditorScreen';
 import { RiffTrainerScreen } from './src/screens/RiffTrainerScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { SkillDetailScreen } from './src/screens/SkillDetailScreen';
@@ -49,6 +50,7 @@ type Route =
   | { name: 'add-quest' }
   | { name: 'quest-completion'; activeId: string }
   | { name: 'riff-trainer' }
+  | { name: 'riff-editor'; chartId?: string }
   | { name: 'badges' }
   | { name: 'settings' };
 
@@ -143,6 +145,8 @@ function AppShell() {
   const openQuestCompletion = (activeId: string) =>
     push({ name: 'quest-completion', activeId });
   const openRiffTrainer = () => push({ name: 'riff-trainer' });
+  const openRiffEditor = (chartId?: string) =>
+    push({ name: 'riff-editor', chartId });
   const openBadges = () => push({ name: 'badges' });
   const openSettings = () => push({ name: 'settings' });
 
@@ -239,7 +243,10 @@ function AppShell() {
         );
         break;
       case 'riff-trainer':
-        content = <RiffTrainerScreen onBack={pop} />;
+        content = <RiffTrainerScreen onBack={pop} onOpenEditor={openRiffEditor} />;
+        break;
+      case 'riff-editor':
+        content = <RiffChartEditorScreen chartId={current.chartId} onBack={pop} />;
         break;
       case 'badges':
         content = <BadgesScreen onBack={pop} />;

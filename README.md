@@ -5,7 +5,7 @@
 
 Peritia is a personal life-RPG that turns real-world skill development into a character sheet. Every skill has a 0–100 proficiency level, ten ranks, a metric profile, quests, and optional evidence. Practice earns XP, but rank gates require you to demonstrate the metrics.
 
-**Status:** v1 implemented — Android release APK built; Riff Trainer adaptive Follow mode with separate accuracy/speed scoring device-tested on a Pixel 9a
+**Status:** v1 implemented — Android release APK built; Riff Trainer adaptive Follow mode with separate accuracy/speed scoring and a data-driven multi-riff library/editor with single-riff JSON import/export device-tested on a Pixel 9a
 **Last updated:** 2026-12-22
 
 ---
@@ -128,7 +128,7 @@ In scope for v1:
 - Journal and history
 - Finance metric skill
 - JSON export/import
-- Guitar Riff Trainer: monophonic live pitch, adaptive Follow mode with separate accuracy and speed, one transcribed chart plus custom riffs
+- Guitar Riff Trainer: monophonic live pitch, adaptive Follow mode with separate accuracy and speed, data-driven multi-riff library (bundled chart, editable local overrides, custom/recorded riffs), full chart editor, and single-riff JSON import/export
 
 Out of scope for v1:
 
@@ -561,7 +561,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 | `completions` | Quest completion history, notes, text evidence, XP, demo key |
 | `assessments` | Initial, re-assessment, and rank-trial history |
 | `riffTakes` | Riff Trainer takes: chart, mode (`follow`, or legacy `learn`/`perform`), accuracy, score, per-note results, XP awarded; Follow takes also store reference tempo, `averageBpm`, `speedPercent`, `wrongAttempts`, `skippedCount`, `missedCount`, `hesitationCount`, and per-note timing/duration fields. Legacy fields stay readable |
-| `customRiffs` | User-recorded riff charts: notes, tempo, title, standard tuning, created date |
+| `customRiffs` | Persisted custom riffs and local overrides of bundled charts. Stores full chart metadata (title, artist, source, tuning and open-string MIDI, tempo, time signature, difficulty), notes (start beat, duration, string, fret, derived MIDI, technique, slide endpoints), total beats, and created/updated timestamps. A chart with a bundled ID is a local override; resetting removes it and restores the bundled chart. Normalization drops malformed charts and keeps legacy custom riffs compatible |
 | `financeCheckins` | Monthly finance snapshots and computed scores |
 | `dailyCheckins` | Sleep, nutrition, mood, and energy by date |
 | `nutritionReceipts` | Persisted `nutrition.daily` receipts keyed by `dedupeKey`; corrected versions replace older versions, `recordedAt` resolves out-of-order imports, delete tombstones suppress older upserts, explicitly recorded zeros remain distinct from omitted fields, and `deleted` records are retained |
@@ -576,6 +576,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 - **Rank gates** are derived at runtime from the skill state and `metDemoKeys`; they are not stored.
 - **`mergeReceipts`** is a pure idempotent merge in `src/logic/nutritionReceipts.ts`, also exposed by `AppProvider`. It replaces corrected `nutrition.daily` records by `dedupeKey`, keeps newest `recordedAt`, accepts `deleted` / `operation: 'delete'` tombstones, and does not shallow-merge corrected payloads. `mergeReceipts` is separate from full-state `importState`, which replaces an entire character.
 - **Curated quests** live in `src/data/quests.ts`; custom quests live in `customQuests`.
+- **Riffs** are pure data in `src/data/riffCharts.ts` (bundled charts and tuning presets). `src/logic/riffLibrary.ts` provides catalog merging/override resolution, lenient saved-data normalization, strict editor/import validation, bar/beat helpers, and single-riff JSON serialization/parsing. `RiffNote.midi` is derived from the chart's `openStringMidis` and string/fret; legacy charts without `openStringMidis` fall back to their tuning preset then standard tuning.
 - **Attributes, character level, rank labels, reminders, and badge eligibility** are derived on render.
 - **Recent Nutrition** is derived on render from persisted `nutritionReceipts`; no separate cached totals are stored. Vitality is unchanged.
 - **Badge definitions** live in `src/data/badges.ts`; only earned badges are persisted.
@@ -587,6 +588,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 - Export uses the cache directory and the Android share sheet.
 - Import accepts JSON or plain text, validates the document shape, and normalizes missing optional arrays.
 - Import replaces the entire character; there is no partial merge.
+- Single-riff export writes `peritia-riff-<slug>.json` with `{ format: "peritia.riff", version: 1, exportedAt, chart }` via the Android share sheet. Single-riff import accepts that envelope or a raw chart object, validates metadata and notes, and prompts Replace or Import as copy when the ID already exists. Importing a bundled ID saves a local override unless reset; it does not alter bundled data files.
 - Erasing all data clears the SQLite row and returns to onboarding.
 - Demo mode can be loaded or reset from Settings; it replaces the current character, so export first.
 
@@ -628,6 +630,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 | 15 | Finance check-in | `FinanceCheckinScreen.tsx` | Monthly finance values and score preview |
 | 16 | Riff Trainer | `RiffTrainerScreen.tsx` | Live guitar pitch trainer: mic check, calibration, adaptive Follow mode, Tune and Record modes, multi-string fretboard, riff library, note-by-note recorder, separate accuracy/speed results and bar review |
 | 17 | Recent Nutrition | `RecentNutritionScreen.tsx` | Recently recorded `nutrition.daily` receipts, source, known + additional numeric fields, units, local dates, explicit zeros, missing (`—`), corrections, tombstones, and no Vitality scoring changes |
+| 18 | Riff Chart Editor | `RiffChartEditorScreen.tsx` | Full-screen riff metadata and TAB editor: title, artist, source, tuning presets, tempo, time signature, difficulty, total bars, bar/beat/duration/string/fret notes, slide/legato/bend techniques, slide endpoints, validation, unsaved-change guard, bundled-override and reset guidance |
 
 ### Navigation
 
@@ -635,7 +638,7 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 - The Attributes tab is the first screen and is deliberately limited to the character summary and derived attributes.
 - The Skills tab is the Skill Atlas; skill detail remains a stack route above the tabs.
 - Side quests are not shown on the Attributes screen. The Quest board defaults to side quests for skills in focus.
-- Detail flows are stack routes above the tabs.
+- Detail flows are stack routes above the tabs; the Riff Trainer opens a full-screen `riff-editor` route for chart editing and returns to the trainer after saving.
 - The stack is custom state in `App.tsx`; there is no router library.
 - Android back pops the stack, then returns to the Attributes tab, then exits.
 - Full-screen flows are used instead of native modal sheets for reliability.
@@ -644,29 +647,31 @@ Peritia uses a **single-document SQLite store**, not normalized tables.
 
 The Guitar skill exposes a live **Riff Trainer** from its detail screen. It is a monophonic adaptive pitch trainer, not a polyphonic chord recognizer.
 
-- **Chart:** “Ek Haseena Thi” lead line, transcribed by hand from the supplied Soundslice TAB screenshot. 24 bars, 4/4, 100 BPM, 90 notes on the high e, B, and G strings. Rhythm is a practice simplification and the chart tempo is a reference, not a forced grid. Slides accept either endpoint.
+- **Chart library:** bundled charts live in `src/data/riffCharts.ts` as data, not as a hardcoded single-chart path. The initial bundled riff is “Ek Haseena Thi” lead line, transcribed by hand from the supplied Soundslice TAB screenshot: 24 bars, 4/4, 100 BPM, 90 notes on the high e, B, and G strings. Rhythm is a practice simplification and the chart tempo is a reference, not a forced grid. Slides accept either endpoint. Future bundled riffs can be added to the bundled chart list; `src/logic/riffLibrary.ts` merges the catalog and resolves active chart IDs safely.
 - **Input:** a local Expo native module (`modules/riff-audio`) records with Android `AudioRecord`, detects pitch with YIN, waits for stable pitch frames after each onset, segments notes, and emits Expo note-start and note-end events. Audio is processed on-device and never uploaded.
 - **Follow mode:** the main trainer mode replaced the timed Learn and Perform grids. There is no falling-note timeline, count-in, auto-miss, or fixed tempo grid. The tab waits on the current note and listens to the player's pace. Each detected monophonic note is aligned against the current tab note or one of the next six notes (`FOLLOW_LOOKAHEAD_NOTES = 6`): a match advances the cursor, matching a later note marks the intervening notes skipped, and a wrong pitch is recorded as a wrong attempt without advancing the cursor, so the player can retry the same note. Silence and long pauses do nothing. Slides accept either endpoint, and repeated pitches match the first available note.
 - **Accuracy and speed are separate:** accuracy is matched notes divided by total chart notes. Slow, clean playing stays at 100% accuracy. Speed comes from matched transitions: `60,000 × tab beat delta / onset interval`, stored per note with interval, beat distance, and local BPM, then weighted per bar and overall. Intervals slower than `FOLLOW_MAX_BEAT_MS` (2100 ms per beat) are treated as pauses and excluded from tempo. Speed is displayed as average BPM and as a percentage of the chart's reference tempo.
 - **Hesitation detection:** a transition is flagged as a hesitation when it exceeds the median of the last four recent local BPMs × 1.6 + 120 ms. Hesitation time is stored per note and counted per bar. Native `onNoteEnd` durations attach to matched hits and wrong attempts without changing scoring.
 - **Follow controls and tab feedback:** the live screen shows the current note (note name, string, fret, bar/beat, technique), the current bar plus next bar in a waiting TAB strip, live accuracy and speed, and heard-vs-expected pitch feedback. Controls are **Hear** (reference tone), **Skip** (marks the current note skipped and starts the next timing gap fresh), **Restart bar** (clears that bar's results and wrong attempts and returns the cursor to its first note while keeping earlier bars), and **Finish** (always available; unplayed notes become missed). Leaving mid-take offers Keep playing, Discard, or Finish. The player can also try a wrong pitch and retry the same note.
 - **Follow results:** separate accuracy and average BPM/the reference-tempo percentage rings, matched/skipped/missed/wrong-pitch/slow-spot counts, XP card, a focus list of unplayed, skipped, wrong-pitch, or hesitant notes with heard notes and extra hesitation time, and a bar-by-bar colored TAB review with matched/skipped/missed cells, per-bar BPM, slow bars, and wrong-pitch counts. Play again restarts Follow mode.
-- **Tune mode:** a separate trainer mode with a live six-string fretboard. The player selects one string, or enables multi-string dots and selects several, and the detected pitch appears as a dot at each selected string's fret with the note name, position, cents, frequency, confidence, and input level. A **Hold** control freezes the current note while settings are adjusted. The displayed note only switches after a new pitch persists, so transient noise does not make it flicker. The fretboard defaults to 0–24 and supports presets plus a custom start/end range. Detection controls cover input sensitivity (noise gate), minimum confidence, pitch tolerance, stable frames, and frequency range; settings persist and apply to Follow and Record mode.
-- **Riff library:** bundled charts plus custom riffs recorded on the device. The active riff is selected from the trainer lobby, shown in the hero, and remembered across sessions. Custom riffs are marked Custom and can be deleted; the bundled chart cannot.
-- **Record a riff:** open the recorder from the library, play notes one at a time into the mic, pause/resume capture, undo or delete individual notes, name the riff, set 60–180 BPM, and save it to the library. Each note is auto-placed at its lowest available fret in standard tuning and the riff uses one note per beat.
+- **Tune mode:** a separate trainer mode with a live six-string fretboard. The player selects one string, or enables multi-string dots and selects several, and the detected pitch appears as a dot at each selected string's fret with the note name, position, cents, frequency, confidence, and input level. The reference tone, open-string MIDI, and fret dots follow the active chart's tuning; the screen shows the tuning label. A **Hold** control freezes the current note while settings are adjusted. The displayed note only switches after a new pitch persists, so transient noise does not make it flicker. The fretboard defaults to 0–24 and supports presets plus a custom start/end range. Detection controls cover input sensitivity (noise gate), minimum confidence, pitch tolerance, stable frames, and frequency range; settings persist and apply to Follow and Record mode.
+- **Riff library:** `buildRiffLibrary(customRiffs)` merges bundled charts with persisted custom riffs and bundled-ID overrides, marking each item as bundled, bundled-and-edited, or custom. The active riff is selectable from the lobby, shown in the hero and Guitar skill detail card, and remembered across sessions. Each riff row offers **Edit**, **Export**, and **Delete** for custom riffs or **Reset** for a bundled override; bundled charts cannot be deleted. The library also offers **New riff** (editor), **Import JSON**, and **Record a riff from mic**. Deleting a custom riff or resetting an override leaves existing takes readable because `RiffTake` stores its own `chartId` and `chartTitle` snapshot.
+- **Full chart editor:** the `riff-editor` screen edits metadata (title, artist, source, tuning label plus Standard/Drop D/Eb Standard/D Standard/Open G/DADGAD presets, tempo 30–200 BPM, time signature numerator and denominator, difficulty) and notes (bar, beat, duration in beats, string 1–6, fret 0–24, technique none/slide/legato/bend, optional slide-from/slide-to frets). Note MIDI is derived from the tuning's open-string MIDI plus the fret, and Follow mode uses the chart's tuning and time signature for pitch matching, lookahead, and bar calculations. Notes are filtered by bar so long charts stay manageable; invalid or out-of-range bar values stay visible for correction. Validation blocks empty titles, empty note lists, bad values, and lengths shorter than the last note, with an error list and toast. Leaving with unsaved changes asks for confirmation. Editing a bundled chart saves a local override in `customRiffs`; Reset restores the default bundled chart. Imported charts with custom `openStringMidis` are preserved.
+- **Record a riff:** open the recorder from the library, play notes one at a time into the mic, pause/resume capture, undo or delete individual notes, name the riff, set 60–180 BPM, and save it to the library. Each note is auto-placed at its lowest available fret in standard tuning and the riff uses one note per beat; saved recordings can then be edited in the full chart editor to adjust tuning, string/fret placement, rhythm, or metadata.
 - **Calibration:** `settings.riffCalibrationMs` compensates for Android input latency. Default 80 ms; adjustable in 10 ms steps from the trainer lobby.
-- **XP and legacy takes:** Follow mode awards 15 XP once per chart per day and writes a Journal event with accuracy, speed, matched notes, and wrong-pitch count; takes count toward weekly XP and active days. Legacy Learn and Perform takes remain readable in history with their old labels, timed fields, and XP semantics (10 Learn / 15 Perform), but the timed modes are no longer offered. `settings.riffTempos` and the old timed helpers stay loadable for backward compatibility.
+- **XP and legacy takes:** Follow mode awards 15 XP once per active chart ID per day and writes a Journal event with accuracy, speed, matched notes, and wrong-pitch count; takes count toward weekly XP and active days. Editing metadata or overriding a bundled chart keeps the same chart ID, so daily XP and history remain attached to it; importing with a new ID starts a separate daily claim. Legacy Learn and Perform takes remain readable in history with their old labels, timed fields, and XP semantics (10 Learn / 15 Perform), but the timed modes are no longer offered. `settings.riffTempos` and the old timed helpers stay loadable for backward compatibility.
 - **No automatic certification:** riff takes are practice evidence only. Rank changes still require a metric re-assessment or rank trial.
 
 Current limits:
 
-- One bundled chart; no MIDI or MusicXML import.
+- One bundled chart is shipped in v1 data; the library and editor are data-driven for more bundled riffs, and single-riff JSON is the interchange format. MIDI and MusicXML import are not implemented.
+- Tuning presets cover six common tunings plus a custom label; arbitrary per-string open-string MIDI values imported from JSON are preserved and editable through JSON/re-export, not through individual per-string fields in the editor UI.
 - Monophonic single-note lines only; Follow's first version assumes one note at a time, and strummed chords/polyphony are deferred.
 - The pitch matcher requires exact semitones (with slide endpoints accepted). Bends and vibrato are not scored; wrong pitches keep the cursor on the expected note.
 - Alignment looks ahead six notes; a skipped note further ahead is treated as a wrong pitch until its place in the tab is reached.
 - Follow speed depends on native note segmentation and calibration, and repeated pitches match the first available note rather than a later duplicate.
 - The chart rhythm is a practice simplification, not a note-for-note transcription of the recording.
-- Custom riffs are recorded monophonically at one note per beat and auto-placed at the lowest available fret; exact string/fret and rhythm are not captured.
+- The mic recorder still captures one note per beat and auto-places notes at the lowest available fret in standard tuning; the full editor can subsequently adjust exact string/fret, rhythm/duration, techniques, and metadata.
 
 ### Mockup status
 
@@ -694,7 +699,7 @@ The per-screen HTML mockup gate was superseded after the Character mockup was ap
 | 6 — History and backup | Complete | Journal, heatmap, badges, export/import, in-app reminders |
 | 7 — Polish | Complete | Haptics, empty states, toasts, loading, Android back handling |
 | 8 — Release build | Complete | Signed standalone APK built; on-device smoke test pending |
-| 9 — Riff Trainer | Complete | Live mic trainer, 90-note chart, adaptive Follow mode with separate accuracy/speed; tested on a Pixel 9a. Timed Learn/Perform replaced and kept only as readable legacy takes |
+| 9 — Riff Trainer | Complete | Live mic trainer, 90-note bundled chart, adaptive Follow mode with separate accuracy/speed; tested on a Pixel 9a. Timed Learn/Perform replaced and kept only as readable legacy takes. Multi-riff library, full chart editor, bundled local overrides with reset, and single-riff JSON import/export added on top of the same catalog |
 
 ### Release build (Android)
 
@@ -758,15 +763,16 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 ### Build status
 
 - TypeScript: `npx tsc --noEmit` passes.
-- Expo health: `npx expo-doctor` currently reports 7 pre-existing patch-level dependency version mismatches (Expo SDK 58 expected versions); no project-code check fails. Earlier release checks passed 20/20 before those dependency versions drifted.
+- Tests: `npm test` passes 43/43 focused pure-logic and saved-data compatibility tests, including riff library merge/override, validation, JSON import/export, alternate tuning pitch matching, meter/bar helpers, and legacy state/backup compatibility.
+- Expo health: `npx expo-doctor` currently reports 19/20 checks with 7 pre-existing dependency version mismatches (one `expo` minor and six patch-level Expo SDK 58 packages); no project-code check fails. Earlier release checks passed 20/20 before those dependency versions drifted.
 - Prebuild: Android project generated successfully.
-- Release APK: **built successfully** on 2026-11-22 in 30m 44s.
-- APK size: 85,044,677 bytes (~81.1 MiB).
+- Release APK: rebuilt successfully on 2026-12-22 in 1m 20s incremental (`npm run android:release`; initial full build was 2026-11-22 in 30m 44s). Stable `dist/Peritia-1.0.0.apk` refreshed from this build.
+- APK size: 85,231,393 bytes (~81.3 MiB).
 - Signature: APK Signature Scheme v2, debug certificate (`CN=Android Debug`).
 - Package check: `com.peritia.app`, version `1.0.0` (`versionCode` 1), min SDK 24, target SDK 36, compile SDK 37.
 - Alignment: `zipalign` verification passes.
 - ABI coverage: ARM64, ARMv7, x86, and x86_64 native libraries present.
-- SHA-256: `405666da64cd137d35f6793e422209117ea14da220b373cb7482852adce7cb6d`.
+- SHA-256: `beb565ce0f9162619a59a5929d3aff3f1ee53f7e8d5f963cde3706f55b902328`.
 - Debug APK with Riff Trainer: **built successfully** on 2026-11-25 (`:app:assembleDebug`, 1m 35s incremental). The local `riff-audio` Expo module is autolinked and its Kotlin/`AudioRecord`/YIN code compiles into the APK. Artifact: `android/app/build/outputs/apk/debug/app-debug.apk` (debug builds load JS from Metro; use `npm run android` when testing).
 - Tune mode / library build: `:riff-audio:compileDebugKotlin` and `:app:assembleDebug` pass after adding the runtime `configure` function, multi-string Tune mode, riff library, and note-by-note recorder. The debug APK was rebuilt on 2026-11-27; Tune live pitch detection was re-verified on-device with the 2026-12-22 build, while multi-string dots and the recorder remain pending on-device verification.
 - Metro bundle: `npx expo export --platform android` succeeds (2,986 modules, 4.8 MB Hermes bundle), confirming the trainer screen and native-module wrapper resolve at runtime.
@@ -793,8 +799,17 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
   - Results: Play again restarted the count-in; quitting mid-run returned to the lobby with the mic still on. Recent takes and “Personal best · 2” appeared in both the lobby and the Guitar detail screen.
   - Test input was host-speaker tones rather than a real guitar; a play-through with an actual guitar is still recommended.
 - Legacy timed-mode results copy: pitch-matched notes that fall outside the good timing window were shown as “pitches matched” rather than “notes hit”; Follow mode replaced this with its separate accuracy/speed results.
-- The existing `dist/Peritia-1.0.0.apk` predates the Riff Trainer; rebuild the release before sideloading a standalone APK with the trainer.
-- On-device smoke test: Riff Trainer flow verified; the broader app smoke test remains pending.
+- Multi-riff/editor release APK: rebuilt successfully on 2026-12-22 (`npm run android:release`) and installed over the existing app with saved data preserved (`adb install -r`, success). Artifact: `android/app/build/outputs/apk/release/app-release.apk`; stable copy `dist/Peritia-1.0.0.apk` refreshed with matching `.sha256`.
+- Multi-riff library/editor on-device test: **passed on a Pixel 9a** (Android 17, 1080×2424) on 2026-12-22 using the release APK.
+  - Guitar detail card: showed the dynamic active riff prompt and all 11 existing takes (`best 100`) instead of filtering to a hardcoded chart ID; prior takes remained readable.
+  - Lobby library: showed the bundled riff row with Edit/Export and the New riff, Import JSON, and Record actions; TUNING reflected the active chart.
+  - Bundled override/reset: editing the bundled chart showed the local-override notice and full metadata/note editor; selecting the Drop D preset, saving, and returning showed `Bundled · edited`, a Reset action, `Drop D (D A D G B e)` tuning, and the override toast. Reset confirmed and restored the bundled chart and standard tuning.
+  - New riff/editor validation: the New riff route opened with empty metadata and bar-filtered notes; adding a note and saving with no title displayed the validation list and toast (`Title is required.`). Entering `Test Riff` and saving added an active Custom riff. Pressing back after an edit showed the Discard changes? guard with Keep editing/Discard.
+  - Export: the custom riff Export action opened the Android share sheet with `peritia-riff-test-riff.json`.
+  - Import/collision/cleanup: importing a pushed `peritia.riff` file from Downloads added a custom `Device Import Riff` (Drop D, 3/4, 2 notes) and made it active; re-importing the same file showed the existing-ID prompt with Cancel/Import as copy/Replace, and Import as copy created `Device Import Riff (copy)`. Deleting active custom riffs fell back safely to the bundled chart; the test riffs and pushed file were removed afterward, restoring the library to one bundled riff with saved takes intact.
+  - This run used adb/UI automation for library, editor, override/reset, validation, export sheet, and file-picker import; real-guitar audio playback was not part of this pass.
+- `dist/Peritia-1.0.0.apk` was refreshed from the 2026-12-22 release build; rebuild before sideloading any later source changes.
+- On-device smoke test: Riff Trainer Follow mode and multi-riff library/editor/import-export flows verified; the broader app smoke test remains pending.
 
 ### MVP acceptance criteria
 
@@ -905,6 +920,10 @@ sha256sum -c dist/Peritia-1.0.0.apk.sha256
 | 2026-12-22 | Follow mode reports accuracy and speed separately | Accepted | Accuracy = matched / total notes. Speed = local BPM from tab beat delta / onset interval, weighted per bar and overall; pauses slower than 2100 ms per beat are ignored; hesitation = > median(last 4 local BPMs) × 1.6 + 120 ms; slow clean playing stays at 100% accuracy |
 | 2026-12-22 | Follow mode controls, bar review, and XP | Accepted | Hear, Skip (resets timing anchor), Restart bar (clears that bar's results and wrong attempts), Finish, and leave prompt (Keep playing/Discard/Finish); results show separate accuracy/BPM rings, focus list, and bar-by-bar TAB review; 15 XP once per chart per day; Journal records accuracy/speed/notes |
 | 2026-12-22 | Follow mode device-tested on a Pixel 9a | Verified | Release APK installed over existing data; verified lobby/legacy takes, live accuracy/speed, wrong-pitch retention with heard/expected, 6-note skip-ahead, pause exclusion, Restart bar, manual Skip, leave prompt, Finish/results, focus list, bar-by-bar TAB review, daily XP state, and Tune tone detection using host-speaker tones; real-guitar play-through still recommended |
+| 2026-12-22 | Data-driven multi-riff library with bundled overrides | Accepted | `buildRiffLibrary(customRiffs)` merges bundled `RIFF_CHARTS` with persisted overrides and custom riffs, keeping bundle order and marking bundled/edited/custom states. A `customRiffs` entry with a bundled ID is a local override; reset removes it and restores the bundled chart. Active riff fallback resolves safely; takes keep their own chart ID/title snapshots |
+| 2026-12-22 | Full-screen riff chart editor and single-riff JSON | Accepted | New `riff-editor` stack route edits full metadata (title, artist, source, tuning, tempo, time signature, difficulty, total bars) and notes (bar/beat, duration, string, fret, technique, slide endpoints) with bar-filtered editing, validation, unsaved-change confirmation, and bundled-override guidance. Single-riff export uses `peritia.riff` v1 with raw-chart import; ID collisions offer Replace (local override if bundled) or Import as copy |
+| 2026-12-22 | Chart tuning and meter drive matching and tab math | Accepted | Added optional `RiffChart.openStringMidis` and tuning presets (Standard, Drop D, Eb Standard, D Standard, Open G, DADGAD). Follow matching, Tune mode fretboard/reference tone, MIDI derivation, and editor previews use the chart tuning; Follow summaries, restarts, and editor bar/beat helpers use the chart time signature. Legacy charts default to standard tuning and 4 beats per bar |
+| 2026-12-22 | Multi-riff editor and library device-tested on a Pixel 9a | Verified | Release APK installed over existing data; verified dynamic Guitar detail card with all takes, library Edit/Export/New/Import/Record actions, bundled Drop D override with Reset restoring default, new-riff validation and save, unsaved-change guard, JSON export share sheet (`peritia-riff-test-riff.json`), file-picker import, existing-ID Replace/Import as copy prompt, active-delete fallback, and cleanup; saved takes stayed intact |
 
 ---
 
@@ -917,10 +936,9 @@ These are intentionally unresolved and should be recorded here until decided.
 - Whether Tune mode should auto-detect the played string instead of manual string selection.
 - Whether detection thresholds should have separate presets per trainer mode.
 - Whether the riff recorder should preserve the exact played string/fret instead of auto-placement.
-- Whether custom riffs should support rhythmic durations and rests beyond one note per beat.
-- Whether custom riffs should be editable after saving, beyond delete and re-record.
+- Whether the mic recorder should capture rhythmic durations and rests instead of one note per beat.
 - How strummed chords should be detected and scored (polyphonic transcription, chroma matching, or chord templates).
-- Whether future charts should be hand-transcribed, imported from MIDI/MusicXML, or both.
+- Whether future charts should also support MIDI or MusicXML import beyond hand-transcription and single-riff JSON.
 - Whether calibration should become an automatic loopback wizard instead of manual millisecond steps.
 - Exact metric weights per skill.
 - Exact attribute weights after first use.

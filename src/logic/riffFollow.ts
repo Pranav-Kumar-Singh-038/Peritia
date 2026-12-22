@@ -5,7 +5,7 @@ import type {
   RiffNoteResult,
   RiffTake,
 } from '../types';
-import { isPitchAccepted } from './riff';
+import { beatsPerBar, isPitchAccepted, openStringMidisForChart } from './riff';
 
 /** How many upcoming tab notes (including the current note) can match one pitch. */
 export const FOLLOW_LOOKAHEAD_NOTES = 6;
@@ -168,10 +168,11 @@ export function processFollowNote(
   const onsetMs = Math.max(0, event.startMs - calibrationMs - run.startedAtMs);
   const heardMidi = Math.round(event.midi);
 
+  const openStringMidis = openStringMidisForChart(chart);
   let matchIndex = -1;
   const lastCandidate = Math.min(total, run.cursor + lookahead);
   for (let index = run.cursor; index < lastCandidate; index += 1) {
-    if (isPitchAccepted(chart.notes[index], heardMidi)) {
+    if (isPitchAccepted(chart.notes[index], heardMidi, openStringMidis)) {
       matchIndex = index;
       break;
     }
@@ -313,11 +314,11 @@ export function restartFollowBar(
 ): RiffFollowRun {
   const total = chart.notes.length;
   if (run.completed || run.cursor >= total) return run;
-  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
-  const bar = Math.floor(chart.notes[run.cursor].startBeat / beatsPerBar);
+  const bpb = beatsPerBar(chart);
+  const bar = Math.floor(chart.notes[run.cursor].startBeat / bpb);
   const barIndices: number[] = [];
   for (let index = 0; index < total; index += 1) {
-    if (Math.floor(chart.notes[index].startBeat / beatsPerBar) === bar) {
+    if (Math.floor(chart.notes[index].startBeat / bpb) === bar) {
       barIndices.push(index);
     }
   }
@@ -417,14 +418,14 @@ export function summarizeFollowRun(
   chart: RiffChart,
 ): RiffFollowSummary {
   const total = chart.notes.length;
-  const beatsPerBar = Math.max(1, chart.timeSignature?.[0] ?? 4);
+  const bpb = beatsPerBar(chart);
   const lastNoteBar =
     total > 0
-      ? Math.floor(chart.notes[total - 1].startBeat / beatsPerBar)
+      ? Math.floor(chart.notes[total - 1].startBeat / bpb)
       : 0;
   const barCount = Math.max(
     1,
-    Math.ceil(Math.max(chart.totalBeats, (lastNoteBar + 1) * beatsPerBar) / beatsPerBar),
+    Math.ceil(Math.max(chart.totalBeats, (lastNoteBar + 1) * bpb) / bpb),
   );
 
   const resultFor = (index: number): RiffNoteResult =>
@@ -440,8 +441,8 @@ export function summarizeFollowRun(
 
   const barBuckets = Array.from({ length: barCount }, (_, index) => ({
     bar: index + 1,
-    startBeat: index * beatsPerBar,
-    endBeat: (index + 1) * beatsPerBar,
+    startBeat: index * bpb,
+    endBeat: (index + 1) * bpb,
     notesTotal: 0,
     hits: 0,
     skipped: 0,
@@ -456,7 +457,7 @@ export function summarizeFollowRun(
   for (let index = 0; index < total; index += 1) {
     const note = chart.notes[index];
     const result = resultFor(index);
-    const barIndex = clamp(Math.floor(note.startBeat / beatsPerBar), 0, barCount - 1);
+    const barIndex = clamp(Math.floor(note.startBeat / bpb), 0, barCount - 1);
     const bucket = barBuckets[barIndex];
     bucket.notesTotal += 1;
     if (result.grade === 'hit') {
@@ -493,7 +494,7 @@ export function summarizeFollowRun(
   for (const attempt of run.wrongAttempts) {
     const note = chart.notes[attempt.expectedIndex];
     if (!note) continue;
-    const barIndex = clamp(Math.floor(note.startBeat / beatsPerBar), 0, barCount - 1);
+    const barIndex = clamp(Math.floor(note.startBeat / bpb), 0, barCount - 1);
     wrongByBar.set(barIndex, (wrongByBar.get(barIndex) ?? 0) + 1);
   }
 
