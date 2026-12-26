@@ -14,6 +14,10 @@ import androidx.core.content.ContextCompat
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
@@ -30,7 +34,9 @@ import kotlin.math.sqrt
  * Live monophonic pitch detection for the Riff Trainer.
  *
  * AudioRecord -> YIN -> note segmentation -> Expo events.
- * All processing stays on the device. Nothing is written to disk.
+ * All processing stays on the device. When JS asks for a Follow take
+ * recording, the same captured PCM stream is also written to a temporary
+ * local WAV file; nothing is uploaded.
  */
 class RiffAudioModule : Module() {
   companion object {
@@ -73,6 +79,8 @@ class RiffAudioModule : Module() {
   private var pitchHistoryIndex = 0
   private var lastPitchFrameAt = 0L
   @Volatile private var toneTrack: AudioTrack? = null
+  private val recordingLock = Any()
+  @Volatile private var wavRecorder: WavRecorder? = null
 
   // Runtime detection thresholds. Tune mode updates these from JS without
   // restarting the microphone.
@@ -113,6 +121,36 @@ class RiffAudioModule : Module() {
 
     Function("isRecording") {
       running.get()
+    }
+
+    AsyncFunction("startAudioRecording") { path: String, promise: Promise ->
+      try {
+        synchronized(recordingLock) {
+          if (wavRecorder != null) {
+            throw IllegalStateException("Audio recording is already active.")
+          }
+          if (!running.get()) {
+            throw IllegalStateException("Microphone is not running.")
+          }
+          wavRecorder = WavRecorder(path, SAMPLE_RATE)
+        }
+        promise.resolve(null)
+      } catch (error: Exception) {
+        Log.e(TAG, "Could not start audio recording", error)
+        promise.reject(
+          "ERR_RECORDING_START",
+          error.message ?: "Could not start audio recording.",
+          error,
+        )
+      }
+    }
+
+    AsyncFunction("stopAudioRecording") { promise: Promise ->
+      promise.resolve(finalizeAudioRecording())
+    }
+
+    Function("isAudioRecording") {
+      synchronized(recordingLock) { wavRecorder != null }
     }
 
     Function("playTone") { frequency: Double, durationMs: Int ->
@@ -257,6 +295,10 @@ class RiffAudioModule : Module() {
         if (read < 0) break
         continue
       }
+
+      // Write the untouched mic stream before pitch processing. This is a
+      // no-op unless JS armed a Follow take recording.
+      wavRecorder?.write(hop, 0, read)
 
       if (filled < FRAME_SIZE) {
         val copy = min(read, FRAME_SIZE - filled)
@@ -521,8 +563,21 @@ class RiffAudioModule : Module() {
       } catch (_: InterruptedException) {
       }
     }
+    // Finalize any still-open recording so stopping the mic never leaves a
+    // half-written WAV behind. JS that expects the result calls
+    // stopAudioRecording() before stop().
+    finalizeAudioRecording()
     noteTracker = null
     Log.d(TAG, "Microphone stopped")
+  }
+
+  private fun finalizeAudioRecording(): Map<String, Any?>? {
+    val recorder = synchronized(recordingLock) {
+      val current = wavRecorder
+      wavRecorder = null
+      current
+    } ?: return null
+    return recorder.finish()
   }
 
   private fun playTone(frequency: Double, durationMs: Int) {
@@ -606,6 +661,142 @@ class RiffAudioModule : Module() {
     val endMs: Long,
     val durationMs: Long,
   )
+
+  private class WavRecorder(private val path: String, private val sampleRate: Int) {
+    private val lock = Any()
+    private val file = File(path)
+    private val output: BufferedOutputStream
+    private var byteBuffer = ByteArray(0)
+    private var closed = false
+    private var headerPatched = false
+    private var dataBytes = 0L
+    private var errorMessage: String? = null
+
+    init {
+      file.parentFile?.mkdirs()
+      output = BufferedOutputStream(FileOutputStream(file, false), 32 * 1024)
+      try {
+        writeHeader(0L)
+      } catch (error: Exception) {
+        errorMessage = error.message ?: "Could not write the recording header."
+        closeStreamLocked()
+      }
+    }
+
+    fun write(samples: ShortArray, offset: Int, count: Int) {
+      if (count <= 0) return
+      synchronized(lock) {
+        if (closed || errorMessage != null) return
+        try {
+          val byteCount = count * 2
+          if (byteBuffer.size < byteCount) byteBuffer = ByteArray(byteCount)
+          var cursor = 0
+          for (index in offset until offset + count) {
+            val sample = samples[index].toInt()
+            byteBuffer[cursor++] = (sample and 0xFF).toByte()
+            byteBuffer[cursor++] = ((sample shr 8) and 0xFF).toByte()
+          }
+          output.write(byteBuffer, 0, byteCount)
+          dataBytes += byteCount.toLong()
+        } catch (error: Exception) {
+          errorMessage = error.message ?: "Could not write the recording."
+          closeStreamLocked()
+        }
+      }
+    }
+
+    fun finish(): Map<String, Any?> {
+      synchronized(lock) {
+        if (!closed) closeStreamLocked()
+        if (!headerPatched) {
+          headerPatched = true
+          try {
+            patchHeader()
+          } catch (error: Exception) {
+            if (errorMessage == null) {
+              errorMessage = error.message ?: "Could not finalize the recording."
+            }
+          }
+        }
+      }
+      val durationMs =
+        if (sampleRate > 0) dataBytes * 1000L / (sampleRate * 2L) else 0L
+      val result = mutableMapOf<String, Any?>(
+        "path" to path,
+        "durationMs" to durationMs,
+        "byteSize" to if (file.exists()) file.length() else dataBytes,
+      )
+      errorMessage?.let { result["error"] = it }
+      return result
+    }
+
+    private fun closeStreamLocked() {
+      if (closed) return
+      closed = true
+      try {
+        output.flush()
+      } catch (error: Exception) {
+        if (errorMessage == null) {
+          errorMessage = error.message ?: "Could not flush the recording."
+        }
+      }
+      try {
+        output.close()
+      } catch (error: Exception) {
+        if (errorMessage == null) {
+          errorMessage = error.message ?: "Could not close the recording."
+        }
+      }
+    }
+
+    private fun writeHeader(dataSize: Long) {
+      val dataInt = dataSize.coerceIn(0L, Int.MAX_VALUE.toLong() - 36L).toInt()
+      writeAscii("RIFF")
+      writeIntLE(36 + dataInt)
+      writeAscii("WAVE")
+      writeAscii("fmt ")
+      writeIntLE(16)
+      writeShortLE(1)
+      writeShortLE(1)
+      writeIntLE(sampleRate)
+      writeIntLE(sampleRate * 2)
+      writeShortLE(2)
+      writeShortLE(16)
+      writeAscii("data")
+      writeIntLE(dataInt)
+    }
+
+    private fun patchHeader() {
+      if (!file.exists()) return
+      val dataInt = dataBytes.coerceIn(0L, Int.MAX_VALUE.toLong() - 36L).toInt()
+      RandomAccessFile(file, "rw").use { raf ->
+        raf.seek(4L)
+        raf.write(intLE(36 + dataInt))
+        raf.seek(40L)
+        raf.write(intLE(dataInt))
+      }
+    }
+
+    private fun writeAscii(text: String) {
+      output.write(text.toByteArray(Charsets.US_ASCII))
+    }
+
+    private fun writeIntLE(value: Int) {
+      output.write(intLE(value))
+    }
+
+    private fun writeShortLE(value: Int) {
+      output.write(value and 0xFF)
+      output.write((value shr 8) and 0xFF)
+    }
+
+    private fun intLE(value: Int): ByteArray = byteArrayOf(
+      (value and 0xFF).toByte(),
+      ((value shr 8) and 0xFF).toByte(),
+      ((value shr 16) and 0xFF).toByte(),
+      ((value shr 24) and 0xFF).toByte(),
+    )
+  }
 
   private class NoteTracker(
     private val onStart: (NoteStart) -> Unit,

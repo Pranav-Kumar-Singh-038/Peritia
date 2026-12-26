@@ -33,6 +33,15 @@ export interface RiffErrorEvent {
   message: string;
 }
 
+export interface RiffAudioRecordingResult {
+  /** Filesystem path of the finalized WAV file (not a file:// URI). */
+  path: string;
+  durationMs: number;
+  byteSize: number;
+  /** Present when the native recorder hit a write/finalize error. */
+  error?: string;
+}
+
 export interface RiffDetectionConfig {
   /** Noise gate in RMS. Below this level the frame is treated as silence. */
   minRms: number;
@@ -60,6 +69,9 @@ type NativeRiffAudio = {
   start: () => Promise<void>;
   stop: () => Promise<void>;
   isRecording: () => boolean;
+  startAudioRecording: (path: string) => Promise<void>;
+  stopAudioRecording: () => Promise<RiffAudioRecordingResult | null>;
+  isAudioRecording: () => boolean;
   playTone: (frequency: number, durationMs: number) => void;
   configure: (
     minRms: number,
@@ -100,6 +112,23 @@ export const RiffAudio = {
   },
   isRecording(): boolean {
     return nativeModule?.isRecording() ?? false;
+  },
+  isAudioRecording(): boolean {
+    return nativeModule?.isAudioRecording() ?? false;
+  },
+  /** Start writing the live mic stream to a local WAV while pitch detection keeps running. */
+  startAudioRecording(path: string): Promise<void> {
+    if (!nativeModule) {
+      return Promise.reject(
+        new Error('Riff audio module is not linked. Rebuild the Android app.'),
+      );
+    }
+    return nativeModule.startAudioRecording(path);
+  },
+  /** Finalize the WAV; returns null when no recording was active. */
+  stopAudioRecording(): Promise<RiffAudioRecordingResult | null> {
+    if (!nativeModule) return Promise.resolve(null);
+    return nativeModule.stopAudioRecording();
   },
   playTone(frequency: number, durationMs = 900): void {
     nativeModule?.playTone(frequency, durationMs);

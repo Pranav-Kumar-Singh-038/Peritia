@@ -71,6 +71,13 @@ import {
   type RiffFollowSummary,
 } from '../logic/riffFollow';
 import {
+  formatRecordingDuration,
+  formatRecordingSize,
+  isRiffRecordingArtifactName,
+  riffRecordingDirectory,
+  riffTakeRecordingUri,
+} from '../logic/riffRecording';
+import {
   buildRiffLibrary,
   parseRiffChartFile,
   resolveActiveRiffChartId,
@@ -164,6 +171,21 @@ interface FollowResultState {
   summary: RiffFollowSummary;
   run: RiffFollowRun;
   saved: SavedTake | null;
+}
+
+type TakeRecordingStatus =
+  | 'recording'
+  | 'finalizing'
+  | 'ready'
+  | 'unavailable'
+  | 'discarded';
+
+interface TakeRecordingState {
+  status: TakeRecordingStatus;
+  uri: string | null;
+  durationMs: number;
+  byteSize: number;
+  message: string | null;
 }
 
 interface TuneDetection {
@@ -334,6 +356,10 @@ export function RiffTrainerScreen({
   const [detected, setDetected] = useState<{ midi: number; confidence: number } | null>(null);
   const [feedback, setFeedback] = useState<FollowFeedbackView | null>(null);
   const [result, setResult] = useState<FollowResultState | null>(null);
+  const [takeRecording, setTakeRecording] = useState<TakeRecordingState | null>(null);
+  const [sharingRecording, setSharingRecording] = useState(false);
+  const recordingRef = useRef<TakeRecordingState | null>(null);
+  const mountedRef = useRef(true);
   const [tuneDetected, setTuneDetected] = useState<TuneDetection | null>(null);
   const [recordNotes, setRecordNotes] = useState<RecordedRiffNote[]>([]);
   const [recordTitle, setRecordTitle] = useState('');
@@ -418,6 +444,99 @@ export function RiffTrainerScreen({
     [clearFinishTimer],
   );
 
+  const cleanupRecordingsDirectory = useCallback(async () => {
+    const cacheDirectory = FileSystem.cacheDirectory;
+    if (!cacheDirectory) return;
+    const directory = riffRecordingDirectory(cacheDirectory);
+    try {
+      const names = await FileSystem.readDirectoryAsync(directory);
+      await Promise.all(
+        names
+          .filter(isRiffRecordingArtifactName)
+          .map((name) =>
+            FileSystem.deleteAsync(`${directory}${name}`, { idempotent: true }).catch(
+              () => {},
+            ),
+          ),
+      );
+    } catch {
+      // Directory is created by the native recorder and may not exist yet.
+    }
+  }, []);
+
+  const deleteRecordingUri = useCallback(async (uri: string | null): Promise<void> => {
+    if (!uri) return;
+    try {
+      await FileSystem.deleteAsync(uri, { idempotent: true });
+    } catch {
+      // The recordings directory is cleaned again when leaving Results.
+    }
+  }, []);
+
+  const discardTakeRecording = useCallback(
+    (afterStop?: Promise<unknown>): Promise<void> => {
+      const current = recordingRef.current;
+      recordingRef.current = null;
+      setTakeRecording(null);
+      setSharingRecording(false);
+      const uri = current?.uri ?? null;
+      if (!uri) return Promise.resolve();
+      if (afterStop) {
+        return afterStop
+          .catch(() => {})
+          .then(() => deleteRecordingUri(uri));
+      }
+      return deleteRecordingUri(uri);
+    },
+    [deleteRecordingUri],
+  );
+
+  const beginTakeRecording = useCallback(async (title: string, startedAt: number) => {
+    const cacheDirectory = FileSystem.cacheDirectory;
+    if (!isRiffAudioAvailable || !cacheDirectory) {
+      const unavailable: TakeRecordingState = {
+        status: 'unavailable',
+        uri: null,
+        durationMs: 0,
+        byteSize: 0,
+        message: 'Local audio recording is not available on this device.',
+      };
+      recordingRef.current = unavailable;
+      setTakeRecording(unavailable);
+      return;
+    }
+    const uri = riffTakeRecordingUri(cacheDirectory, title, new Date(startedAt));
+    const nativePath = uri.replace(/^file:\/\//, '');
+    const recording: TakeRecordingState = {
+      status: 'recording',
+      uri,
+      durationMs: 0,
+      byteSize: 0,
+      message: null,
+    };
+    recordingRef.current = recording;
+    setTakeRecording(recording);
+    try {
+      await RiffAudio.startAudioRecording(nativePath);
+    } catch (error) {
+      if (recordingRef.current?.uri === uri) {
+        const unavailable: TakeRecordingState = {
+          status: 'unavailable',
+          uri: null,
+          durationMs: 0,
+          byteSize: 0,
+          message:
+            error instanceof Error
+              ? error.message
+              : 'Could not start the take recording.',
+        };
+        recordingRef.current = unavailable;
+        setTakeRecording(unavailable);
+      }
+      deleteRecordingUri(uri);
+    }
+  }, [deleteRecordingUri]);
+
   const finishRun = useCallback(() => {
     const engine = engineRef.current;
     if (engine.phase !== 'follow') return;
@@ -450,24 +569,151 @@ export function RiffTrainerScreen({
       missedCount: nextSummary.missed,
       hesitationCount: nextSummary.hesitationCount,
     });
+    const recordingAtFinish = recordingRef.current;
+    const wasRecording = recordingAtFinish?.status === 'recording';
+    if (wasRecording && recordingAtFinish) {
+      const finalizing: TakeRecordingState = {
+        ...recordingAtFinish,
+        status: 'finalizing',
+      };
+      recordingRef.current = finalizing;
+      setTakeRecording(finalizing);
+    }
     engine.phase = 'results';
     engine.run = finished;
-    RiffAudio.stop().catch(() => {});
-    setMicStatus('idle');
     setDetected(null);
     resetTuneDisplay();
     setLevelDb(-90);
     setResult({ summary: nextSummary, run: finished, saved });
     setPhase('results');
     forceRender();
+
+    const finalizedUri = recordingAtFinish?.uri ?? null;
+    void (async () => {
+      let result: Awaited<ReturnType<typeof RiffAudio.stopAudioRecording>> = null;
+      let stopError: string | null = null;
+      if (wasRecording) {
+        try {
+          result = await RiffAudio.stopAudioRecording();
+        } catch (error) {
+          stopError =
+            error instanceof Error
+              ? error.message
+              : 'Could not finalize the recording.';
+        }
+      }
+      try {
+        await RiffAudio.stop();
+      } catch {
+        // The take is already saved; mic shutdown errors are harmless here.
+      }
+      if (mountedRef.current) setMicStatus('idle');
+      if (!wasRecording) return;
+      const current = recordingRef.current;
+      if (
+        !finalizedUri ||
+        current?.status !== 'finalizing' ||
+        current.uri !== finalizedUri
+      ) {
+        if (result?.path) {
+          deleteRecordingUri(
+            result.path.startsWith('file://')
+              ? result.path
+              : `file://${result.path}`,
+          );
+        }
+        return;
+      }
+      const resultUri = result?.path
+        ? result.path.startsWith('file://')
+          ? result.path
+          : `file://${result.path}`
+        : finalizedUri;
+      if (
+        stopError ||
+        !result ||
+        result.error ||
+        result.durationMs <= 0 ||
+        result.byteSize <= 44
+      ) {
+        const unavailable: TakeRecordingState = {
+          status: 'unavailable',
+          uri: null,
+          durationMs: 0,
+          byteSize: 0,
+          message: stopError ?? result?.error ?? 'No audio was captured.',
+        };
+        recordingRef.current = unavailable;
+        setTakeRecording(unavailable);
+        deleteRecordingUri(resultUri);
+        return;
+      }
+      const ready: TakeRecordingState = {
+        status: 'ready',
+        uri: resultUri,
+        durationMs: result.durationMs,
+        byteSize: result.byteSize,
+        message: null,
+      };
+      recordingRef.current = ready;
+      setTakeRecording(ready);
+    })();
   }, [
     calibration,
     chart,
     clearFeedback,
     clearFinishTimer,
+    deleteRecordingUri,
     resetTuneDisplay,
     saveRiffTake,
   ]);
+
+  const saveTakeRecording = useCallback(async () => {
+    const current = recordingRef.current;
+    if (
+      sharingRecording ||
+      !current ||
+      current.status !== 'ready' ||
+      !current.uri
+    ) {
+      return;
+    }
+    setSharingRecording(true);
+    try {
+      if (!(await Sharing.isAvailableAsync())) {
+        showToast('Sharing is not available on this device.', 'danger');
+        return;
+      }
+      await Sharing.shareAsync(current.uri, {
+        mimeType: 'audio/wav',
+        dialogTitle: 'Save recording',
+        UTI: 'com.microsoft.waveform-audio',
+      });
+    } catch {
+      showToast('Could not share that recording.', 'danger');
+    } finally {
+      if (mountedRef.current) setSharingRecording(false);
+    }
+  }, [sharingRecording, showToast]);
+
+  const discardResultRecording = useCallback(async () => {
+    const current = recordingRef.current;
+    if (!current || current.status !== 'ready') return;
+    const uri = current.uri;
+    const discarded: TakeRecordingState = {
+      ...current,
+      status: 'discarded',
+      uri: null,
+    };
+    recordingRef.current = discarded;
+    setTakeRecording(discarded);
+    if (!uri) return;
+    try {
+      await FileSystem.deleteAsync(uri, { idempotent: true });
+    } catch {
+      // The temp file is also cleaned when leaving Results.
+    }
+  }, []);
 
   useEffect(() => {
     finishRunRef.current = finishRun;
@@ -662,6 +908,7 @@ export function RiffTrainerScreen({
     clearFinishTimer();
     setFeedback(null);
     suppressUntilRef.current = 0;
+    await discardTakeRecording();
     const engine = engineRef.current;
     const now = Date.now();
     engine.phase = 'follow';
@@ -670,17 +917,22 @@ export function RiffTrainerScreen({
     engine.lastHandledAt = 0;
     setResult(null);
     resetTuneDisplay();
+    await beginTakeRecording(chart.title, now);
     setPhase('follow');
     forceRender();
   }, [
+    beginTakeRecording,
     chart.id,
+    chart.title,
     clearFeedback,
     clearFinishTimer,
+    discardTakeRecording,
     ensureMic,
     resetTuneDisplay,
   ]);
 
   const quitToLobby = useCallback(() => {
+    void discardTakeRecording();
     const engine = engineRef.current;
     engine.phase = 'lobby';
     engine.startedAt = 0;
@@ -698,7 +950,7 @@ export function RiffTrainerScreen({
     recordPausedRef.current = false;
     resetTuneDisplay();
     forceRender();
-  }, [clearFeedback, clearFinishTimer, resetTuneDisplay]);
+  }, [clearFeedback, clearFinishTimer, discardTakeRecording, resetTuneDisplay]);
 
   const leaveFollow = useCallback(() => {
     const engine = engineRef.current;
@@ -1051,14 +1303,21 @@ export function RiffTrainerScreen({
     [calibration, updateSettings],
   );
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    void cleanupRecordingsDirectory();
+    return () => {
+      mountedRef.current = false;
+      recordingRef.current = null;
       clearFeedback();
       clearFinishTimer();
-      RiffAudio.stop().catch(() => {});
-    },
-    [clearFeedback, clearFinishTimer],
-  );
+      RiffAudio.stop()
+        .catch(() => {})
+        .finally(() => {
+          void cleanupRecordingsDirectory();
+        });
+    };
+  }, [cleanupRecordingsDirectory, clearFeedback, clearFinishTimer]);
 
   if (phase === 'results' && result) {
     return (
@@ -1067,8 +1326,15 @@ export function RiffTrainerScreen({
         summary={result.summary}
         run={result.run}
         saved={result.saved}
-        onBack={onBack}
-        onReplay={() => startFollow()}
+        recording={takeRecording}
+        savingRecording={sharingRecording}
+        onSaveRecording={() => void saveTakeRecording()}
+        onDiscardRecording={() => void discardResultRecording()}
+        onBack={() => {
+          void discardTakeRecording();
+          onBack();
+        }}
+        onReplay={() => void startFollow()}
         onReview={() => quitToLobby()}
       />
     );
@@ -1125,6 +1391,7 @@ export function RiffTrainerScreen({
         micStatus={micStatus}
         micError={micError}
         calibration={calibration}
+        recordingAudio={takeRecording?.status === 'recording'}
         onQuit={leaveFollow}
         onSkip={skipCurrent}
         onRestartBar={restartCurrentBar}
@@ -2687,6 +2954,7 @@ function FollowView({
   micStatus,
   micError,
   calibration,
+  recordingAudio,
   onQuit,
   onSkip,
   onRestartBar,
@@ -2701,6 +2969,7 @@ function FollowView({
   micStatus: MicStatus;
   micError: string | null;
   calibration: number;
+  recordingAudio: boolean;
   onQuit: () => void;
   onSkip: () => void;
   onRestartBar: () => void;
@@ -2755,6 +3024,12 @@ function FollowView({
             <Text style={styles.gameSub}>
               FOLLOW · {chart.tempo} BPM REFERENCE
             </Text>
+            {recordingAudio ? (
+              <View style={styles.followRecBadge}>
+                <View style={styles.followRecDot} />
+                <Text style={styles.followRecText}>REC AUDIO</Text>
+              </View>
+            ) : null}
           </View>
           <View style={styles.gameScore}>
             <Text style={styles.gameScoreValue}>
@@ -2973,6 +3248,10 @@ function ResultsView({
   summary,
   run,
   saved,
+  recording,
+  savingRecording,
+  onSaveRecording,
+  onDiscardRecording,
   onBack,
   onReplay,
   onReview,
@@ -2981,6 +3260,10 @@ function ResultsView({
   summary: RiffFollowSummary;
   run: RiffFollowRun;
   saved: SavedTake | null;
+  recording: TakeRecordingState | null;
+  savingRecording: boolean;
+  onSaveRecording: () => void;
+  onDiscardRecording: () => void;
   onBack: () => void;
   onReplay: () => void;
   onReview: () => void;
@@ -3182,6 +3465,79 @@ function ResultsView({
           <Text style={styles.xpMeta}>
             {Math.round(summary.durationMs / 1000)}s take
           </Text>
+        </View>
+      </Card>
+
+      <SectionHeader title="Take recording" note="Local WAV" />
+      <Card style={styles.card}>
+        <View style={styles.recordingBody}>
+          {recording?.status === 'ready' && recording.uri ? (
+            <>
+              <View style={styles.recordingRow}>
+                <IconBubble
+                  icon="mic"
+                  size={38}
+                  iconSize={17}
+                  color={colors.teal}
+                  background={colors.tealSoft}
+                  border={colors.tealBorder}
+                />
+                <View style={styles.recordingCopy}>
+                  <Text style={styles.recordingTitle}>Follow take audio</Text>
+                  <Text style={styles.recordingMeta}>
+                    {formatRecordingDuration(recording.durationMs)} ·{' '}
+                    {formatRecordingSize(recording.byteSize)} · WAV mono 44.1 kHz
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.recordingNote}>
+                Save opens the Android share sheet — choose Files or Downloads to
+                keep a local copy. This temporary file is removed when you leave
+                Results. Audio is captured from the mic, including any reference
+                tones.
+              </Text>
+              <View style={styles.recordingActions}>
+                <GoldButton
+                  label={savingRecording ? 'Opening share…' : 'Save recording'}
+                  icon="download"
+                  onPress={onSaveRecording}
+                  disabled={savingRecording}
+                  style={{ flex: 1 }}
+                />
+                <OutlineButton
+                  label="Discard"
+                  icon="trash"
+                  danger
+                  onPress={onDiscardRecording}
+                  disabled={savingRecording}
+                  style={{ flex: 1 }}
+                />
+              </View>
+            </>
+          ) : recording?.status === 'discarded' ? (
+            <>
+              <Text style={styles.recordingTitle}>Recording discarded</Text>
+              <Text style={styles.recordingNote}>
+                The temporary audio was deleted. The scored take above is still
+                saved.
+              </Text>
+            </>
+          ) : recording?.status === 'finalizing' ? (
+            <>
+              <Text style={styles.recordingTitle}>Finalizing recording…</Text>
+              <Text style={styles.recordingNote}>
+                Closing the WAV file. Save becomes available in a moment.
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text style={styles.recordingTitle}>No recording for this take</Text>
+              <Text style={styles.recordingNote}>
+                {recording?.message ??
+                  'Audio recording was not available for this take. The scored take is still saved.'}
+              </Text>
+            </>
+          )}
         </View>
       </Card>
 
@@ -4927,6 +5283,40 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 20,
   },
+  recordingBody: {
+    padding: 14,
+    gap: 10,
+  },
+  recordingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  recordingCopy: {
+    flex: 1,
+    minWidth: 0,
+  },
+  recordingTitle: {
+    fontFamily: fonts.semibold,
+    fontSize: 11,
+    color: colors.text,
+  },
+  recordingMeta: {
+    fontFamily: fonts.regular,
+    fontSize: 9,
+    color: colors.faint,
+    marginTop: 2,
+  },
+  recordingNote: {
+    fontFamily: fonts.regular,
+    fontSize: 9.5,
+    lineHeight: 14,
+    color: colors.muted,
+  },
+  recordingActions: {
+    flexDirection: 'row',
+    gap: 8,
+  },
 
   followTab: {
     marginTop: 8,
@@ -5143,6 +5533,24 @@ const styles = StyleSheet.create({
     fontFamily: fonts.semibold,
     fontSize: 8.5,
     color: colors.muted,
+  },
+  followRecBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 3,
+  },
+  followRecDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: colors.rose,
+  },
+  followRecText: {
+    fontFamily: fonts.semibold,
+    fontSize: 7.5,
+    letterSpacing: 1.2,
+    color: colors.rose,
   },
   followMicWarning: {
     flexDirection: 'row',
